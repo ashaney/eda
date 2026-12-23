@@ -88,7 +88,7 @@ test "large file preview reads prefix cleanly without failing" {
         std.sys.Fs.write_atomic(big_path, std.bytes.of_str(text).view_of())?
         let (items, _) = list_directory(tmp.path(), false, SortMode.Name)
         assert items.len() == 1
-        let p = load_preview(items[0], false, SortMode.Name, 50)
+        let p = load_preview(items.item(0), false, SortMode.Name, 50)
         assert p.kind is PreviewKind.Text
         assert p.summary.contains("first 48K")
         assert p.lines.len() > 100
@@ -250,5 +250,120 @@ test "trash prompt names marks from other folders, and fuzzy jump says when it s
         assert walk_subtree(dir, false, 1).len() == 1
         assert jump_title(3, 9, false) == " fuzzy jump (3/9) "
         assert jump_title(3, 9, true) == " fuzzy jump (3/9, first 9 files only) "
+    }
+}
+
+priv fn selected_name(b: Browser) -> str {
+    match b.current_item() { .Some(it) => it.name, .None => "" }
+}
+
+test "changes by other programs keep the cursor, and a deleted folder falls back to its parent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-live")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let work = join_path(dir, "work")
+        assert create_entry(dir, "work/") is .Ok(_)
+        assert create_entry(work, "b.txt") is .Ok(_)
+        assert create_entry(work, "c.txt") is .Ok(_)
+        assert create_entry(work, "d.txt") is .Ok(_)
+        let opts = default_options()
+        opts.start_dir = work.clone()
+        let env0 = HostEnv { home: "", xdg_config: "", xdg_data: "", xdg_state: "" }
+        let .Ok(b) = Browser.open(opts, env0, 1_700_000_000_000_000_000) else {
+            assert false
+            return
+        }
+        let watch = FolderWatch.open()
+        defer watch.close()
+        watch.set(b.watched_paths(watch.fd < 0))
+        assert watch.changed().is_empty()
+        b.move_by(1, 16)
+        assert selected_name(b) == "c.txt"
+
+        assert create_entry(work, "a.txt") is .Ok(_)
+        b.refresh_changed(watch.changed())
+        assert b.visible_len() == 4 && selected_name(b) == "c.txt"
+
+        // The item under the cursor goes away: the cursor stays on its row.
+        std.sys.Fs.remove(join_path(work, "c.txt"))?
+        b.refresh_changed(watch.changed())
+        assert b.visible_len() == 3 && selected_name(b) == "d.txt"
+
+        std.sys.Fs.remove_tree(work)?
+        b.refresh_changed(watch.changed())
+        assert b.cwd() == dir && b.status_msg == "work was moved or deleted"
+    }
+}
+
+test "previews that arrive after the cursor moved or the folder was reloaded are dropped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-late")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.write_atomic(join_path(dir, "a.txt"), std.bytes.of_str("first\n").view_of())?
+        std.sys.Fs.write_atomic(join_path(dir, "b.txt"), std.bytes.of_str("second\n").view_of())?
+        let opts = default_options()
+        opts.start_dir = dir.clone()
+        let env0 = HostEnv { home: "", xdg_config: "", xdg_data: "", xdg_state: "" }
+        let .Ok(b) = Browser.open(opts, env0, 1_700_000_000_000_000_000) else {
+            assert false
+            return
+        }
+        let .Some(first) = b.next_preview() else { assert false; return }
+        assert b.next_preview() is .None // already on its way
+        b.move_by(1, 16)
+        let .Some(second) = b.next_preview() else { assert false; return }
+        b.show_preview(first.stamp, load_preview(first.item, false, SortMode.Name, 50))
+        assert b.tabs[0].preview.path.is_empty()
+        b.show_preview(second.stamp, load_preview(second.item, false, SortMode.Name, 50))
+        assert b.tabs[0].preview.lines[0] == "second"
+
+        assert b.reload("b.txt")
+        b.show_preview(second.stamp, load_preview(second.item, false, SortMode.Name, 50))
+        assert b.tabs[0].preview.path.is_empty()
+    }
+}
+
+test "folders opened from a listing on screen match a fresh read, and links open their target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-reuse")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = std.sys.Fs.resolve(tmp.path())?
+        let dir = join_path(top, "base")
+        assert create_entry(top, "base/") is .Ok(_)
+        assert create_entry(dir, "one/") is .Ok(_)
+        assert create_entry(dir, "two/") is .Ok(_)
+        assert create_entry(join_path(dir, "two"), "x.txt") is .Ok(_)
+        assert create_entry(join_path(dir, "two"), "y.txt") is .Ok(_)
+        std.sys.Fs.symlink("two", join_path(dir, "zlink"))?
+        let opts = default_options()
+        opts.start_dir = dir.clone()
+        let env0 = HostEnv { home: "", xdg_config: "", xdg_data: "", xdg_state: "" }
+        let .Ok(b) = Browser.open(opts, env0, 1_700_000_000_000_000_000) else {
+            assert false
+            return
+        }
+        b.move_by(1, 16)
+        b.refresh_preview()
+        let _ = b.handle_event(press('l'), "", 16, 15, 20, 38, 2, 16)
+        assert b.cwd() == join_path(dir, "two") && b.visible_len() == 2 && selected_name(b) == "x.txt"
+        assert b.tabs[0].parent_items.item(b.tabs[0].parent_idx).name == "two"
+
+        b.move_by(1, 16)
+        let _ = b.handle_event(press('h'), "", 16, 15, 20, 38, 2, 16)
+        assert b.cwd() == dir && b.visible_len() == 3 && selected_name(b) == "two"
+        assert b.tabs[0].parent_items.item(b.tabs[0].parent_idx).path == dir
+
+        // Going back in returns to the row the cursor was on.
+        let _ = b.handle_event(press('l'), "", 16, 15, 20, 38, 2, 16)
+        assert selected_name(b) == "y.txt"
+        let _ = b.handle_event(press('h'), "", 16, 15, 20, 38, 2, 16)
+
+        b.move_by(1, 16)
+        b.refresh_preview()
+        assert selected_name(b) == "zlink"
+        let _ = b.handle_event(press('l'), "", 16, 15, 20, 38, 2, 16)
+        assert b.cwd() == join_path(dir, "two")
     }
 }

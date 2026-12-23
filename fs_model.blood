@@ -22,7 +22,6 @@ pub fn SortMode.next(m: SortMode) -> SortMode {
 @derive(Eq, Show)
 pub struct Item {
     pub name: str
-    pub sort_key: str
     pub path: str
     pub is_dir: bool
     pub is_symlink: bool
@@ -31,6 +30,48 @@ pub struct Item {
     pub mtime_ns: i64
     pub mode: u16
     pub link_target: str
+    pub has_meta: bool
+}
+
+/// One row of a `Listing`. Huge folders hold a hundred thousand of these, so a row keeps only what
+/// it cannot share: `Listing.item` adds the path and the link target.
+pub struct Entry {
+    pub name: str
+    pub is_dir: bool
+    pub is_symlink: bool
+    pub is_exec: bool
+    /// Whether `mode`, `size` and `mtime_ns` have been read yet.
+    pub has_meta: bool
+    pub mode: u16
+    pub size: u64
+    pub mtime_ns: i64
+}
+
+/// The sorted contents of `dir`. `links` maps each symlink's name to its target.
+pub struct Listing {
+    pub dir: str
+    pub rows: Vec<Entry>
+    pub links: Map<str, str>
+}
+
+pub fn empty_listing() -> Listing { Listing { dir: "", rows: [], links: Map.new() } }
+
+pub fn Listing.len(l: Listing) -> u64 { l.rows.len() }
+
+pub fn Listing.item(l: Listing, i: u64) -> Item {
+    let name = l.rows[i].name.clone()
+    Item {
+        path: join_path(l.dir, name),
+        is_dir: l.rows[i].is_dir,
+        is_symlink: l.rows[i].is_symlink,
+        is_exec: l.rows[i].is_exec,
+        size: l.rows[i].size,
+        mtime_ns: l.rows[i].mtime_ns,
+        mode: l.rows[i].mode,
+        link_target: if l.rows[i].is_symlink { l.links.get_cloned(name) ?? "" } else { "" },
+        has_meta: l.rows[i].has_meta,
+        name,
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -42,7 +83,7 @@ pub struct Preview {
     pub lang: str
     pub summary: str
     pub lines: Vec<str>
-    pub dir_items: Vec<Item>
+    pub dir_items: Listing
     pub render_width: u64
 }
 
@@ -53,9 +94,19 @@ pub fn empty_preview() -> Preview {
         lang: "",
         summary: "",
         lines: [],
-        dir_items: [],
+        dir_items: empty_listing(),
         render_width: 0,
     }
+}
+
+/// Everything `load_preview` needs, so a worker thread can run it without the `Browser`.
+/// `stamp` ties the result to the listing it was asked from.
+pub struct PreviewJob {
+    pub stamp: u64
+    pub item: Item
+    pub show_hidden: bool
+    pub sort: SortMode
+    pub width: u64
 }
 
 pub struct GitInfo {
@@ -178,22 +229,38 @@ pub fn is_markdown_name(name: str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-priv fn sort_items(mut items: Vec<Item>, sort: SortMode) {
-    items.sort_by { a, b =>
+priv fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Orders names without regard to ASCII case. Names that differ only in case order by their bytes.
+priv fn name_cmp(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        let p = ascii_lower(x[i])
+        let q = ascii_lower(y[i])
+        if p != q { return if p < q { Ordering.Less } else { Ordering.Greater } }
+    }
+    if x.len() != y.len() { return if x.len() < y.len() { Ordering.Less } else { Ordering.Greater } }
+    a.cmp(b)
+}
+
+priv fn sort_rows(mut rows: Vec<Entry>, sort: SortMode) {
+    rows.sort_by { a, b =>
         if a.is_dir != b.is_dir {
             return if a.is_dir { Ordering.Less } else { Ordering.Greater }
         }
         match sort {
-            SortMode.Name => a.sort_key.cmp(b.sort_key),
+            SortMode.Name => name_cmp(a.name, b.name),
             SortMode.Size => {
                 if a.size > b.size { Ordering.Less }
                 else if a.size < b.size { Ordering.Greater }
-                else { a.sort_key.cmp(b.sort_key) }
+                else { name_cmp(a.name, b.name) }
             },
             SortMode.Mtime => {
                 if a.mtime_ns > b.mtime_ns { Ordering.Less }
                 else if a.mtime_ns < b.mtime_ns { Ordering.Greater }
-                else { a.sort_key.cmp(b.sort_key) }
+                else { name_cmp(a.name, b.name) }
             },
         }
     }
@@ -216,55 +283,64 @@ pub fn validate_directory(dir: str) -> Result<str, str> needs { std.sys.Fs } {
     if !(st.kind is .Dir) {
         return .Err("not a directory: $resolved")
     }
-    match (try std.sys.Fs.list(resolved)) {
-        .Ok(_) => .Ok(resolved),
+    // Opening the folder needs the same permission as listing it, without reading every entry.
+    match (try std.sys.Fs.open_os(std.path.OsPath.from_str(resolved), std.sys.OpenHow.ReadNonBlock)) {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(resolved)
+        },
         .Err(_) => .Err("cannot read directory: $resolved"),
     }
 }
 
-pub fn list_directory(dir: str, show_hidden: bool, sort: SortMode) -> (Vec<Item>, str) needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => return ([], "cannot read $dir"),
+/// Lists `dir`. Sorting by name needs no sizes or dates, so those wait for `hydrate`.
+pub fn list_directory(dir: str, show_hidden: bool, sort: SortMode) -> (Listing, str) needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return (empty_listing(), "cannot read $dir"),
     }
-    let out: Vec<Item> = Vec.with_capacity<Item>(entries.len())
-    for e in entries {
+    let rows: Vec<Entry> = Vec.with_capacity<Entry>(found.len())
+    let links: Map<str, str> = Map.new()
+    for e in move found {
         if !show_hidden && e.name.starts_with(".") { continue }
-        let full = join_path(dir, e.name)
-        let is_sym = e.kind is .Symlink
-        let is_dir = e.kind is .Dir
-        let size: u64 = 0
-        let mtime_ns: i64 = 0
-        let mode: u16 = 0
-        let link_target = ""
-
-        if (try std.sys.Fs.stat(full)) is .Ok(st) {
-            size = st.len
-            mtime_ns = st.modified.ns
-            mode = st.mode
+        let row = Entry {
+            is_dir: e.kind is .Dir,
+            is_symlink: e.kind is .Symlink,
+            is_exec: false,
+            has_meta: false,
+            mode: 0,
+            size: 0,
+            mtime_ns: 0,
+            name: e.name,
         }
-        if is_sym {
-            if (try std.sys.Fs.read_link(full)) is .Ok(t) { link_target = move t }
-            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(tst) {
-                is_dir = tst.kind is .Dir
-                if !is_dir { size = tst.len }
-            }
-        }
-        let is_exec = !is_dir && (mode & 73u16) != 0
-        out.push(Item {
-            name: e.name.clone(),
-            sort_key: std.text.ascii_lower_str(e.name),
-            path: full,
-            is_dir,
-            is_symlink: is_sym,
-            is_exec,
-            size,
-            mtime_ns,
-            mode,
-            link_target,
-        })
+        // Only its target says whether a symlink sorts with the folders.
+        if row.is_symlink || !(sort is SortMode.Name) { read_meta(mut row, mut links, dir) }
+        rows.push(move row)
     }
-    sort_items(mut out, sort)
-    (out, "")
+    sort_rows(mut rows, sort)
+    (Listing { dir: dir.clone(), rows: move rows, links: move links }, "")
+}
+
+priv fn read_meta(mut row: Entry, mut links: Map<str, str>, dir: str) needs { std.sys.Fs } {
+    row.has_meta = true
+    let full = join_path(dir, row.name)
+    if (try std.sys.Fs.stat(full)) is .Ok(st) {
+        row.size = st.len
+        row.mtime_ns = st.modified.ns
+        row.mode = st.mode
+    }
+    if row.is_symlink {
+        if (try std.sys.Fs.read_link(full)) is .Ok(t) { links.insert(row.name.clone(), t) }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(tst) {
+            row.is_dir = tst.kind is .Dir
+            if !row.is_dir { row.size = tst.len }
+        }
+    }
+    row.is_exec = !row.is_dir && (row.mode & 73u16) != 0
+}
+
+/// Reads the size, date and mode of a row about to be drawn, unless it already has them.
+pub fn hydrate(mut l: Listing, i: u64) needs { std.sys.Fs } {
+    if i < l.rows.len() && !l.rows[i].has_meta { read_meta(mut l.rows[i], mut l.links, l.dir) }
 }
 
 /// Discovers a Git repo for `dir` via Blood's pure `pkg/git`, returning branch and status badges.
@@ -403,7 +479,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
     if item.is_dir {
         let (children, err) = list_directory(item.path, show_hidden, sort)
         if !err.is_empty() {
-            return Preview { path: item.path.clone(), kind: PreviewKind.Error, lang: "", summary: err, lines: [], dir_items: [], render_width: preview_w }
+            return Preview { path: item.path.clone(), kind: PreviewKind.Error, lang: "", summary: err, lines: [], dir_items: empty_listing(), render_width: preview_w }
         }
         let summary = "${children.len()} items"
         return Preview { path: item.path.clone(), kind: PreviewKind.Dir, lang: "", summary, lines: [], dir_items: children, render_width: preview_w }
@@ -418,7 +494,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
                 lang: "",
                 summary: "unreadable or special file (${human_size(item.size)})",
                 lines: [],
-                dir_items: [],
+                dir_items: empty_listing(),
                 render_width: preview_w,
             }
         },
@@ -433,13 +509,13 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
                 lang: "",
                 summary: "$why (${human_size(item.size)})",
                 lines: [],
-                dir_items: [],
+                dir_items: empty_listing(),
                 render_width: preview_w,
             }
         },
     }
     if raw.is_empty() {
-        return Preview { path: item.path.clone(), kind: PreviewKind.Empty, lang: "", summary: "(empty file)", lines: [], dir_items: [], render_width: preview_w }
+        return Preview { path: item.path.clone(), kind: PreviewKind.Empty, lang: "", summary: "(empty file)", lines: [], dir_items: empty_listing(), render_width: preview_w }
     }
     if has_nul(raw.view_of()) {
         return Preview {
@@ -448,7 +524,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
             lang: "",
             summary: "binary file · ${human_size(real_len)}",
             lines: [],
-            dir_items: [],
+            dir_items: empty_listing(),
             render_width: preview_w,
         }
     }
@@ -460,7 +536,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
             lang: "",
             summary: "non-UTF-8 data · ${human_size(real_len)}",
             lines: [],
-            dir_items: [],
+            dir_items: empty_listing(),
             render_width: preview_w,
         }
     }
@@ -471,7 +547,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
         let (lines, line_trunc) = split_preview_lines(rendered, 260)
         let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
         let summary = "markdown · ${human_size(real_len)}$note"
-        return Preview { path: item.path.clone(), kind: PreviewKind.Markdown, lang: "md", summary, lines, dir_items: [], render_width: w }
+        return Preview { path: item.path.clone(), kind: PreviewKind.Markdown, lang: "md", summary, lines, dir_items: empty_listing(), render_width: w }
     }
 
     let (lines, line_trunc) = split_preview_lines(text, 260)
@@ -479,7 +555,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
     let prefix = if lang.is_empty() { "" } else { "$lang · " }
     let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
     let summary = "$prefix${lines.len()} lines · ${human_size(real_len)}$note"
-    Preview { path: item.path.clone(), kind: PreviewKind.Text, lang, summary, lines, dir_items: [], render_width: preview_w }
+    Preview { path: item.path.clone(), kind: PreviewKind.Text, lang, summary, lines, dir_items: empty_listing(), render_width: preview_w }
 }
 
 /// Walks subtree under `root` (respecting `.gitignore`, capped at `max_files`) for fuzzy jump.
@@ -511,6 +587,125 @@ pub fn walk_subtree(root: str, show_hidden: bool, max_files: u64) -> Vec<str> ne
             if out.len() >= max_files { break }
         }
     }
+    out
+}
+
+// ---------- Watching folders for changes ----------
+
+/// IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_FROM/TO, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF
+/// and IN_ONLYDIR. Leaves out IN_MODIFY, which would fire on every write to an open log file.
+priv const WATCH_MASK: u32 = 0x01000FCC
+priv const IN_Q_OVERFLOW: u32 = 0x4000
+priv const IN_IGNORED: u32 = 0x8000
+
+pub struct WatchedDir {
+    pub path: str
+    pub wd: i32
+    pub mtime_ns: i64
+    pub changed: bool
+}
+
+/// Notices changes in folders. Linux signals them on `fd`. Elsewhere `fd` is -1 and `changed`
+/// compares folder dates, so the caller has to poll it.
+pub struct FolderWatch {
+    pub fd: i32
+    pub dirs: Vec<WatchedDir>
+}
+
+pub fn FolderWatch.open() -> FolderWatch needs { std.sys.Fs } {
+    let fd: i32 = try {
+        let h = std.sys.pal_watch_linux_open()?
+        // The event loop waits on the inotify descriptor directly, so its epoll one is not needed.
+        std.sys.pal_watch_linux_close(-1, h.ep)
+        h.ifd
+    } catch {
+        std.sys.IoError { .. } => -1,
+    }
+    FolderWatch { fd, dirs: [] }
+}
+
+pub fn FolderWatch.close(w: FolderWatch) needs { std.sys.Fs } {
+    std.sys.pal_watch_linux_close(w.fd, -1)
+}
+
+priv fn dir_mtime(path: str) -> i64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => st.modified.ns,
+        .Err(_) => 0,
+    }
+}
+
+/// Watches exactly `paths`, leaving watches that are already in place alone.
+pub fn FolderWatch.set(mut w: FolderWatch, paths: Vec<str>) needs { std.sys.Fs } {
+    let next: Vec<WatchedDir> = []
+    for p in paths {
+        let found = false
+        for d in w.dirs {
+            if d.path == p { next.push(d.clone()); found = true; break }
+        }
+        if found { continue }
+        if w.fd >= 0 {
+            let wd = std.sys.pal_watch_linux_add_watch(w.fd, std.bytes.of_str(p).view_of(), WATCH_MASK)
+            next.push(WatchedDir { path: p.clone(), wd, mtime_ns: 0, changed: false })
+        } else {
+            next.push(WatchedDir { path: p.clone(), wd: -1, mtime_ns: dir_mtime(p), changed: false })
+        }
+    }
+    // Two paths to one folder share a watch, so drop it only when neither needs it.
+    for d in w.dirs {
+        let kept = false
+        for n in next {
+            if n.wd == d.wd { kept = true; break }
+        }
+        if !kept { std.sys.pal_watch_linux_rm_watch(w.fd, d.wd) }
+    }
+    w.dirs = move next
+}
+
+priv fn le_u32(buf: Vec<u8>, at: u64) -> u32 {
+    buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24)
+}
+
+/// Returns the watched folders that changed since the last call.
+pub fn FolderWatch.changed(mut w: FolderWatch) -> Vec<str> needs { std.sys.Fs } {
+    if w.fd < 0 {
+        for i in 0..w.dirs.len() {
+            let now = dir_mtime(w.dirs[i].path)
+            if now != w.dirs[i].mtime_ns {
+                w.dirs[i].mtime_ns = now
+                w.dirs[i].changed = true
+            }
+        }
+    } else {
+        // Each record is a 16-byte header (wd, mask, cookie, name length) followed by the name.
+        let buf: Vec<u8> = Vec.filled<u8>(16384, 0u8)
+        loop {
+            let n = std.sys.pal_watch_linux_read(w.fd, mut buf.slice_mut(0, 16384))
+            if n <= 0 { break }
+            let len = n.to_u64()
+            let at: u64 = 0
+            while at + 16 <= len {
+                let wd = le_u32(buf, at)
+                let mask = le_u32(buf, at + 4)
+                for i in 0..w.dirs.len() {
+                    let hit = w.dirs[i].wd >= 0 && w.dirs[i].wd.to_u32() == wd
+                    if hit || (mask & IN_Q_OVERFLOW) != 0 { w.dirs[i].changed = true }
+                    // The kernel dropped this watch. Forget it, so `set` adds it again if the folder returns.
+                    if hit && (mask & IN_IGNORED) != 0 { w.dirs[i].wd = -1 }
+                }
+                at += 16 + le_u32(buf, at + 12).to_u64()
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let kept: Vec<WatchedDir> = []
+    for d in w.dirs {
+        if d.changed { out.push(d.path.clone()) }
+        if w.fd < 0 || d.wd >= 0 {
+            kept.push(WatchedDir { path: d.path.clone(), wd: d.wd, mtime_ns: d.mtime_ns, changed: false })
+        }
+    }
+    w.dirs = move kept
     out
 }
 

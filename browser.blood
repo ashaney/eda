@@ -54,9 +54,9 @@ pub fn default_options() -> Options {
 pub struct Tab {
     pub cwd: str
     pub prev_cwd: str
-    pub parent_items: Vec<Item>
+    pub parent_items: Listing
     pub parent_idx: u64
-    pub all_items: Vec<Item>
+    pub all_items: Listing
     pub visible: Vec<u64>
     pub selected: u64
     pub scroll: u64
@@ -101,15 +101,21 @@ pub struct Browser {
     pub done: bool
     pub cancelled: bool
     pub rev: u64
+    /// Folder whose git status the event loop should load next, or "".
+    pub git_want: str
+    /// Path of the preview being loaded, or "".
+    pub preview_pending: str
+    /// Goes up on every reload, so previews asked for before it are dropped.
+    pub preview_stamp: u64
 }
 
 priv fn make_tab(dir: str) -> Tab {
     Tab {
         cwd: dir.clone(),
         prev_cwd: dir.clone(),
-        parent_items: [],
+        parent_items: empty_listing(),
         parent_idx: 0,
-        all_items: [],
+        all_items: empty_listing(),
         visible: [],
         selected: 0,
         scroll: 0,
@@ -180,6 +186,9 @@ pub fn Browser.open(opts: Options, env: HostEnv, now_ns: i64) -> Result<Browser,
         done: false,
         cancelled: false,
         rev: 1,
+        git_want: "",
+        preview_pending: "",
+        preview_stamp: 0,
     }
     let _ = b.reload("")
     .Ok(b)
@@ -194,7 +203,7 @@ pub fn Browser.current_item(b: Browser) -> Option<Item> {
     if t.visible.is_empty() || t.selected >= t.visible.len() { return .None }
     let ai = t.visible[t.selected]
     if ai >= t.all_items.len() { return .None }
-    .Some(t.all_items[ai].clone())
+    .Some(t.all_items.item(ai))
 }
 
 pub fn Browser.is_marked(b: Browser, path: str) -> bool {
@@ -261,6 +270,23 @@ priv fn Browser.replace_path_in_state(mut b: Browser, old_p: str, new_p: str) {
     }
 }
 
+/// Lists the folder above the active tab's for the left pane.
+priv fn Browser.load_parent(mut b: Browser) needs { std.sys.Fs } {
+    let idx = b.active_tab
+    let dir = b.tabs[idx].cwd.clone()
+    b.tabs[idx].parent_idx = 0
+    if dir == "/" {
+        b.tabs[idx].parent_items = empty_listing()
+        return
+    }
+    let (pitems, _) = list_directory(parent_of(dir), b.show_hidden, b.sort)
+    let base = base_name_of(dir)
+    for i in 0..pitems.len() {
+        if pitems.rows[i].name == base { b.tabs[idx].parent_idx = i; break }
+    }
+    b.tabs[idx].parent_items = move pitems
+}
+
 /// Reloads the active tab. Returns `true` on success, `false` if directory read failed.
 pub fn Browser.reload(mut b: Browser, prefer_name: str) -> bool needs { std.sys.Fs } {
     let idx = b.active_tab
@@ -271,22 +297,8 @@ pub fn Browser.reload(mut b: Browser, prefer_name: str) -> bool needs { std.sys.
     let ok = err.is_empty()
     if !ok { b.status_msg = err }
 
-    if dir == "/" {
-        b.tabs[idx].parent_items = []
-        b.tabs[idx].parent_idx = 0
-    } else {
-        let pdir = parent_of(dir)
-        let (pitems, _) = list_directory(pdir, b.show_hidden, b.sort)
-        let cur_base = base_name_of(dir)
-        let pidx: u64 = 0
-        for i in 0..pitems.len() {
-            if pitems[i].name == cur_base { pidx = i; break }
-        }
-        b.tabs[idx].parent_items = move pitems
-        b.tabs[idx].parent_idx = pidx
-    }
-
-    b.tabs[idx].git = load_git_info(dir)
+    b.load_parent()
+    b.git_want = dir.clone()
     let wanted = if !prefer_name.is_empty() {
         prefer_name.clone()
     } else {
@@ -294,9 +306,88 @@ pub fn Browser.reload(mut b: Browser, prefer_name: str) -> bool needs { std.sys.
     }
     b.apply_filter(wanted)
     b.tabs[idx].preview = empty_preview()
-    b.refresh_preview()
+    b.preview_pending = ""
+    b.preview_stamp += 1
     b.rev += 1
     ok
+}
+
+/// Every folder whose changes would show in a tab. When `polling`, the previewed file is included
+/// too, because rewriting a file does not change its folder's date.
+pub fn Browser.watched_paths(b: Browser, polling: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..b.tabs.len() {
+        out.push(b.tabs[i].cwd.clone())
+        if b.tabs[i].cwd != "/" { out.push(parent_of(b.tabs[i].cwd)) }
+    }
+    let idx = b.active_tab
+    let shown = b.tabs[idx].preview.path.clone()
+    if !shown.is_empty() && (polling || (b.tabs[idx].preview.kind is PreviewKind.Dir)) { out.push(shown) }
+    out
+}
+
+/// Re-reads the active tab's folder, keeping the cursor, scroll and filter. The preview stays too
+/// when the selected item did not change, so reading it is not interrupted.
+priv fn Browser.reload_in_place(mut b: Browser) needs { std.sys.Fs } {
+    let idx = b.active_tab
+    let before = b.current_item()
+    let row = b.tabs[idx].selected
+    let scroll = b.tabs[idx].scroll
+    let preview_scroll = b.tabs[idx].preview_scroll
+    let preview = std.mem.replace(mut b.tabs[idx].preview, empty_preview())
+    let _ = b.reload(match before { .Some(it) => it.name.clone(), .None => "" })
+    b.tabs[idx].scroll = scroll
+    let .Some(old) = before else { return }
+    if b.tabs[idx].visible.is_empty() { return }
+    let ai = b.tabs[idx].visible[b.tabs[idx].selected]
+    if b.tabs[idx].all_items.rows[ai].name != old.name {
+        // The selected item is gone, so stay on the same row.
+        b.tabs[idx].selected = std.num.min(row, b.tabs[idx].visible.len() - 1)
+        return
+    }
+    hydrate(mut b.tabs[idx].all_items, ai)
+    let same = b.tabs[idx].all_items.rows[ai].mtime_ns == old.mtime_ns && b.tabs[idx].all_items.rows[ai].size == old.size
+    if old.has_meta && same {
+        b.tabs[idx].preview = move preview
+        b.tabs[idx].preview_scroll = preview_scroll
+    }
+}
+
+/// Applies changes that other programs made to `dirs`, which come from `watched_paths`.
+pub fn Browser.refresh_changed(mut b: Browser, dirs: Vec<str>) needs { std.sys.Fs } {
+    let idx = b.active_tab
+    for i in 0..b.tabs.len() {
+        if i != idx && (dirs.contains(b.tabs[i].cwd) || dirs.contains(parent_of(b.tabs[i].cwd))) { b.tabs[i].dirty = true }
+    }
+    let cwd = b.tabs[idx].cwd.clone()
+    let file_changed = !(b.tabs[idx].preview.kind is PreviewKind.Dir) && dirs.contains(b.tabs[idx].preview.path)
+    if dirs.contains(cwd) || file_changed {
+        if (try std.sys.Fs.exists(cwd)) is .Ok(false) {
+            let up = parent_of(cwd)
+            while up != "/" && (try std.sys.Fs.exists(up)) is .Ok(false) { up = parent_of(up) }
+            b.tabs[idx].dirty = true
+            b.enter_dir(up, "")
+            b.status_msg = "${base_name_of(cwd)} was moved or deleted"
+            return
+        }
+        b.reload_in_place()
+    } else if dirs.contains(parent_of(cwd)) {
+        b.load_parent()
+        b.rev += 1
+    }
+    if dirs.contains(b.tabs[idx].preview.path) {
+        b.tabs[idx].preview.path = ""
+        b.preview_pending = ""
+        b.preview_stamp += 1
+    }
+}
+
+/// Stores a finished git status on every tab still showing `dir`.
+pub fn Browser.show_git(mut b: Browser, dir: str, info: GitInfo) {
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].cwd == dir { b.tabs[i].git = info.clone() }
+    }
+    b.rev += 1
 }
 
 pub fn Browser.apply_filter(mut b: Browser, prefer_name: str) {
@@ -307,7 +398,7 @@ pub fn Browser.apply_filter(mut b: Browser, prefer_name: str) {
         for i in 0..b.tabs[idx].all_items.len() { vis.push(i) }
     } else {
         let names: Vec<str> = Vec.with_capacity<str>(b.tabs[idx].all_items.len())
-        for it in b.tabs[idx].all_items { names.push(it.name.clone()) }
+        for it in b.tabs[idx].all_items.rows { names.push(it.name.clone()) }
         let ranked = b.matcher.rank_lines(q, names.view_of(), names.len(), fuzzy.QueryMode.Fuzzy)
         for r in ranked { vis.push(r.index) }
     }
@@ -317,7 +408,7 @@ pub fn Browser.apply_filter(mut b: Browser, prefer_name: str) {
     if !prefer_name.is_empty() {
         for i in 0..b.tabs[idx].visible.len() {
             let ai = b.tabs[idx].visible[i]
-            if b.tabs[idx].all_items[ai].name == prefer_name {
+            if b.tabs[idx].all_items.rows[ai].name == prefer_name {
                 b.tabs[idx].selected = i
                 break
             }
@@ -327,7 +418,9 @@ pub fn Browser.apply_filter(mut b: Browser, prefer_name: str) {
     b.rev += 1
 }
 
-pub fn Browser.refresh_preview(mut b: Browser) needs { std.sys.Fs } {
+/// Returns the preview to load next, or `.None` when the selected item's preview is already shown
+/// or on its way. The caller does the loading, so it can happen off the UI thread.
+pub fn Browser.next_preview(mut b: Browser) -> Option<PreviewJob> {
     let idx = b.active_tab
     let .Some(it) = b.current_item() else {
         if !(b.tabs[idx].preview.kind is PreviewKind.Empty) || !b.tabs[idx].preview.path.is_empty() {
@@ -335,18 +428,36 @@ pub fn Browser.refresh_preview(mut b: Browser) needs { std.sys.Fs } {
             b.tabs[idx].preview_scroll = 0
             b.rev += 1
         }
-        return
+        b.preview_pending = ""
+        return .None
     }
     let want_w = if b.preview_width > 4 { b.preview_width - 2 } else { 40 }
-    let same_path = b.tabs[idx].preview.path == it.path
-    let non_empty = !(b.tabs[idx].preview.kind is PreviewKind.Empty)
     let width_ok = !(b.tabs[idx].preview.kind is PreviewKind.Markdown) || b.tabs[idx].preview.render_width == want_w
-    if same_path && non_empty && width_ok {
-        return
+    if b.tabs[idx].preview.path == it.path && width_ok {
+        b.preview_pending = ""
+        return .None
     }
-    b.tabs[idx].preview = load_preview(it, b.show_hidden, b.sort, b.preview_width)
+    if b.preview_pending == it.path { return .None }
+    b.preview_pending = it.path.clone()
+    .Some(PreviewJob { stamp: b.preview_stamp, item: it, show_hidden: b.show_hidden, sort: b.sort, width: b.preview_width })
+}
+
+/// Shows a loaded preview unless the selection or the listing has changed since it was asked for.
+pub fn Browser.show_preview(mut b: Browser, stamp: u64, move p: Preview) {
+    let .Some(it) = b.current_item() else { return }
+    if stamp != b.preview_stamp || p.path != it.path { return }
+    if b.preview_pending == p.path { b.preview_pending = "" }
+    let idx = b.active_tab
+    b.tabs[idx].preview = move p
     b.tabs[idx].preview_scroll = 0
     b.rev += 1
+}
+
+/// Loads the selected item's preview right away, for when no worker thread is available.
+pub fn Browser.refresh_preview(mut b: Browser) needs { std.sys.Fs } {
+    if b.next_preview() is .Some(job) {
+        b.show_preview(job.stamp, load_preview(job.item, job.show_hidden, job.sort, job.width))
+    }
 }
 
 pub fn Browser.ensure_visible(mut b: Browser, viewport: u64) {
@@ -366,7 +477,7 @@ priv fn remember_cursor(mut b: Browser) {
     }
 }
 
-pub fn Browser.move_by(mut b: Browser, delta: i64, viewport: u64) needs { std.sys.Fs } {
+pub fn Browser.move_by(mut b: Browser, delta: i64, viewport: u64) {
     let idx = b.active_tab
     if b.tabs[idx].visible.is_empty() {
         b.tabs[idx].selected = 0
@@ -380,12 +491,64 @@ pub fn Browser.move_by(mut b: Browser, delta: i64, viewport: u64) needs { std.sy
         b.tabs[idx].selected = clamped
         b.ensure_visible(viewport)
         remember_cursor(mut b)
-        b.refresh_preview()
         b.rev += 1
     }
 }
 
+pub fn Browser.hydrate_rows(mut b: Browser, rows: u64) needs { std.sys.Fs } {
+    let idx = b.active_tab
+    for i in 0..rows {
+        let v = b.tabs[idx].scroll + i
+        if v < b.tabs[idx].visible.len() {
+            let ai = b.tabs[idx].visible[v]
+            hydrate(mut b.tabs[idx].all_items, ai)
+        }
+        let ps = b.tabs[idx].preview_scroll + i
+        hydrate(mut b.tabs[idx].preview.dir_items, ps)
+        let pscroll = if b.tabs[idx].parent_idx >= rows { b.tabs[idx].parent_idx - rows + 1 } else { 0 }
+        hydrate(mut b.tabs[idx].parent_items, pscroll + i)
+    }
+}
+
+/// Shows `target` from listings already on screen. Returns false when it has to be read.
+priv fn Browser.enter_cached(mut b: Browser, target: str, prefer_name: str) -> bool needs { std.sys.Fs } {
+    let idx = b.active_tab
+    if b.tabs[idx].dirty { return false }
+    remember_cursor(mut b)
+    let from = b.tabs[idx].cwd.clone()
+    let going_up = from != "/" && parent_of(from) == target && b.tabs[idx].parent_items.len() > 0
+    // A symlink is left to `validate_directory`, which opens the folder it points to.
+    let on_target = match b.current_item() { .Some(it) => it.path == target && !it.is_symlink, .None => false }
+    if on_target && (b.tabs[idx].preview.kind is PreviewKind.Dir) && b.tabs[idx].preview.path == target {
+        let sel = b.tabs[idx].visible[b.tabs[idx].selected]
+        let next = std.mem.replace(mut b.tabs[idx].preview.dir_items, empty_listing())
+        let old = std.mem.replace(mut b.tabs[idx].all_items, move next)
+        b.tabs[idx].parent_items = move old
+        b.tabs[idx].parent_idx = sel
+        b.tabs[idx].preview = empty_preview()
+    } else if going_up {
+        let next = std.mem.replace(mut b.tabs[idx].parent_items, empty_listing())
+        let old = std.mem.replace(mut b.tabs[idx].all_items, move next)
+        let summary = "${old.len()} items"
+        b.tabs[idx].preview = Preview { path: from.clone(), kind: PreviewKind.Dir, lang: "", summary, lines: [], dir_items: move old, render_width: b.preview_width }
+    } else {
+        return false
+    }
+    b.tabs[idx].prev_cwd = from
+    b.tabs[idx].cwd = target.clone()
+    if going_up { b.load_parent() }
+    b.tabs[idx].filter = ""
+    b.mode = InputMode.Normal
+    b.status_msg = ""
+    let wanted = if !prefer_name.is_empty() { prefer_name.clone() } else { b.cursor_mem.get_cloned(target) ?? "" }
+    b.apply_filter(wanted)
+    b.git_want = target.clone()
+    b.rev += 1
+    true
+}
+
 pub fn Browser.enter_dir(mut b: Browser, next_dir: str, prefer_name: str) needs { std.sys.Fs } {
+    if b.enter_cached(next_dir, prefer_name) { return }
     let target = match validate_directory(next_dir) {
         .Ok(r) => r,
         .Err(why) => {
@@ -399,7 +562,6 @@ pub fn Browser.enter_dir(mut b: Browser, next_dir: str, prefer_name: str) needs 
         if !prefer_name.is_empty() {
             b.tabs[idx].filter = ""
             b.apply_filter(prefer_name)
-            b.refresh_preview()
         }
         b.rev += 1
         return
@@ -554,8 +716,6 @@ priv fn Browser.switch_tab(mut b: Browser, target: u64) needs { std.sys.Fs } {
         if b.tabs[target].dirty {
             let cur = match b.current_item() { .Some(it) => it.name, .None => "" }
             let _ = b.reload(cur)
-        } else {
-            b.refresh_preview()
         }
         b.rev += 1
     }
@@ -609,7 +769,6 @@ pub fn Browser.handle_event(
                 InputMode.Filter => {
                     b.tabs[b.active_tab].filter.push(clean)
                     b.apply_filter("")
-                    b.refresh_preview()
                     return true
                 },
                 InputMode.FuzzyJump => {
@@ -805,7 +964,6 @@ pub fn Browser.handle_event(
                     b.tabs[idx].filter = ""
                     b.mode = InputMode.Normal
                     b.apply_filter("")
-                    b.refresh_preview()
                     return true
                 }
                 if code == terminal.KEY_ENTER {
@@ -816,20 +974,17 @@ pub fn Browser.handle_event(
                 if code == terminal.KEY_BACKSPACE || (ctrl && code == 'h') {
                     b.tabs[idx].filter = drop_last_char(b.tabs[idx].filter)
                     b.apply_filter("")
-                    b.refresh_preview()
                     return true
                 }
                 if ctrl && code == 'u' {
                     b.tabs[idx].filter = ""
                     b.apply_filter("")
-                    b.refresh_preview()
                     return true
                 }
                 if !ctrl && !alt && is_printable_key(code) {
                     if std.text.Char.check(code) is .Some(ch) {
                         b.tabs[idx].filter.push_char(ch)
                         b.apply_filter("")
-                        b.refresh_preview()
                         return true
                     }
                 }
@@ -911,7 +1066,6 @@ pub fn Browser.handle_event(
                 if !b.tabs[idx].filter.is_empty() {
                     b.tabs[idx].filter = ""
                     b.apply_filter("")
-                    b.refresh_preview()
                 } else {
                     b.done = true
                     b.rev += 1
@@ -1112,7 +1266,6 @@ pub fn Browser.handle_event(
                     if target < b.tabs[idx].visible.len() {
                         b.tabs[idx].selected = target
                         remember_cursor(mut b)
-                        b.refresh_preview()
                         b.rev += 1
                         return true
                     }

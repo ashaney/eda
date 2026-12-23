@@ -3,7 +3,7 @@ Package {
     name: "eda"
     version: "0.1.0"
     entry: "eda.main"
-    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "fuzzy", source: .Blood }

@@ -16,6 +16,8 @@
 ## Features
 
 - **Framed 3-pane Miller layout** in a sumi-ink and vermilion palette (24-bit truecolor with automatic 256-color fallback), breadcrumb header, relative mtimes, and human-readable sizes.
+- **Fast in huge folders and repos:** git status and previews load on background threads, folders already on screen open without being read again, and only visible rows are looked up on disk.
+- **Live updates:** files created, changed, or deleted by other programs show up on their own, with the cursor and scroll kept in place (inotify on Linux, a once-a-second check elsewhere).
 - **Git awareness (`pkg/git`):** displays the active branch and dirty count in the top bar, `M`/`A`/`?`/`D`/`!` badges next to changed files, and `·` on dirty folders.
 - **Rich previews:**
   - Rendered GFM Markdown (`pkg/md`) with styled headings, lists, and emphasis.
@@ -39,9 +41,11 @@ Requires [Blood 0.0.19](https://github.com/anomalyco/blood) and Clang 16+ on Lin
 git clone https://github.com/ashaney/eda.git
 cd eda
 blood test && blood check
-blood build eda.main -o eda
+blood build eda.main --opt z --lto full -o eda
 install -m 755 eda ~/.local/bin/eda
 ```
+
+`--opt z --lto full` makes the binary about a quarter smaller. Some keys take up to 0.3 ms longer; leave both flags out for the fastest build.
 
 ## Usage
 

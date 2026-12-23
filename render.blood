@@ -538,6 +538,9 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let bar_teal = terminal.style_full(c_teal(), c_bar_bg(), terminal.ATTR_BOLD)
 
     let tab = b.tabs[b.active_tab]
+    // Until the selected item's preview arrives, `tab.preview` still belongs to another item.
+    let loading = match b.current_item() { .Some(it) => tab.preview.path != it.path, .None => false }
+    let preview_kind = if loading { PreviewKind.Empty } else { tab.preview.kind }
 
     // Top bar: brand mark, breadcrumb path, git pill, tabs, badges.
     let top_area = ui.tokens.Area { x: 0, y: 0, w: u.cols, h: 1 }
@@ -588,7 +591,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         if lay.left_w > 0 { draw_pane_frame(mut u.grid, lay.left_x, frame_y, lay.left_w, frame_h, "parent", false) }
         draw_pane_frame(mut u.grid, lay.mid_x, frame_y, lay.mid_w, frame_h, "files", b.mode is InputMode.Normal)
         if lay.right_w > 0 {
-            let ptitle = match tab.preview.kind {
+            let ptitle = match preview_kind {
                 PreviewKind.Markdown => "markdown",
                 PreviewKind.Dir => "contents",
                 PreviewKind.Binary => "binary",
@@ -606,7 +609,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         let pcount = std.num.min(lay.list_h, sat_sub(tab.parent_items.len(), pscroll))
         for i in 0..pcount {
             let idx = pscroll + i
-            let it = tab.parent_items[idx]
+            let it = tab.parent_items.item(idx)
             draw_item_row(mut u.grid, lx, lay.list_y + i, lw, it, idx == tab.parent_idx, false, "", "")
         }
     }
@@ -622,7 +625,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         for i in 0..mcount {
             let vis_idx = tab.scroll + i
             let ai = tab.visible[vis_idx]
-            let it = tab.all_items[ai]
+            let it = tab.all_items.item(ai)
             let mk = b.is_marked(it.path)
             let norm_p = std.path.normalize(it.path)
             let gbadge = if tab.git.in_repo && tab.git.status_ok {
@@ -644,9 +647,9 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     if lay.right_w > pad * 2 + 1 {
         let rx = lay.right_x + pad + 1
         let rw_in = sat_sub(lay.right_w, pad * 2 + 1)
-        match tab.preview.kind {
+        match preview_kind {
             PreviewKind.Empty => {
-                let msg = if tab.preview.summary.is_empty() { "(nothing selected)" } else { tab.preview.summary }
+                let msg = if loading { "loading…" } else if tab.preview.summary.is_empty() { "(nothing selected)" } else { tab.preview.summary }
                 let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, msg, terminal.style_fg(c_dim()))
             },
             PreviewKind.Binary => {
@@ -663,7 +666,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
                     let sc = std.num.min(tab.preview_scroll, total)
                     let cnt = std.num.min(avail, sat_sub(total, sc))
                     for i in 0..cnt {
-                        let it = tab.preview.dir_items[sc + i]
+                        let it = tab.preview.dir_items.item(sc + i)
                         let sz = if it.is_dir { "" } else { human_size(it.size) }
                         draw_item_row(mut u.grid, rx, lay.list_y + 1 + i, rw_in, it, false, false, "", sz)
                     }
