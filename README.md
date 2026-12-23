@@ -9,7 +9,7 @@
 
 ---
 
-`eda` (Japanese *branch*) is a 3-pane terminal file manager inspired by `ranger`, `yazi`, and `nnn`, built on Blood's first-party `terminal`, `git`, `md`, `syntax`, `fuzzy`, and `walk` packages with zero external C libraries.
+`eda` (Japanese *branch*) is a 3-pane terminal file manager inspired by `ranger`, `yazi`, and `nnn`, built on Blood's first-party `terminal`, `git`, `md`, `syntax`, `fuzzy`, `image`, and `walk` packages with zero external C libraries.
 
 > **Pre-alpha note:** Tested on **Blood 0.0.19** (Linux x86-64). Blood is early pre-alpha and changes quickly before 1.0.
 
@@ -25,12 +25,16 @@
   - Rendered GFM Markdown (`pkg/md`) with styled headings, lists, and emphasis.
   - Stateful syntax highlighting with line numbers (`pkg/syntax`) for `.blood`, `.rs`, `.py`, `.sh`, `.json`, `.js`/`.ts`, `.c`/`.h`, `.sql`, and `.diff`.
   - Bounded prefix reads (first 48 KiB / 260 lines) so large files and binaries preview cleanly without exhausting RAM or blocking on special files.
+  - Pictures drawn in the terminal's own cells (`pkg/image`): PNG, JPEG, GIF, WebP, BMP, QOI, and PPM, turned upright by their EXIF data. No graphics protocol needed; Ghostty, kitty, and WezTerm get the finest detail.
   - Child directory listings when a folder is selected.
-- **Subtree fuzzy jump (`f` or `Ctrl-p`):** walks the subtree respecting `.gitignore` (`pkg/walk` + `pkg/fuzzy`) and jumps directly to the chosen file's directory with it selected.
+- **Subtree fuzzy jump (`f` or `Ctrl-p`):** walks the subtree respecting `.gitignore` (`pkg/walk` + `pkg/fuzzy`), previews each match with the matched letters lit up, and jumps to the chosen file's directory with it selected.
+- **Most used folders (`z`):** lists the folders you spend time in, best first, and narrows as you type. A folder counts once you have stayed for two seconds. Kept in `eda/visits` under `$XDG_STATE_HOME` or `~/.local/state`.
+- **Undo (`u`):** puts back the last trash, move, or rename, one after another, for as long as Eda is open. It never overwrites a file that has taken the place.
 - **Tabs, filters, bookmarks, and quick jumps:** up to 9 tabs (`t`, `x`, `[`/`]`, `1`–`9`), live directory fuzzy filter (`/`), quick-jump chord menu (`g`), and persistent single-key bookmarks (`m<a-z>` / `'<a-z>`).
 - **Clean shell and editor integration:** suspends the TUI for `$EDITOR` (`e`/`Enter`), `$SHELL` (`S`), and `Ctrl-z`; writes raw directory bytes to `--cwd-file`; supports `--pick`, `--choose-file`, and `--print0`.
-- **Safe file mutations (all confirmed):**
+- **Safe file mutations:**
   - Atomic exclusive create (`a`, end with `/` for directories, traversal rejected).
+  - Bulk rename: mark items and press `R` to edit all their names in `$EDITOR`. Items may trade names, and nothing changes if any new name would clash.
   - Non-overwriting rename (`R`), streaming permission-preserving copy (`yy` + `p`), and move (`dd` + `p`) with self/descendant, symlink-alias, and mount-boundary guards.
   - FreeDesktop Trash (`D`) writing both `Trash/files/<name>` and `Trash/info/<name>.trashinfo` under `$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`.
   - `--read-only` disables all file mutations, bookmark writes, `$EDITOR`, and `$SHELL` (while leaving navigation and OSC 52 clipboard yank available).
@@ -93,14 +97,17 @@ eda --init fish | source
 | `f` / `Ctrl-p` | Recursive fuzzy jump across subtree |
 | `/` | Live fuzzy filter in current directory (`Enter` keep, `Esc` clear) |
 | `g` | Quick-jump menu (`g` top, `h` `~`, `c` config, `d` `~/Downloads`, `t` `/tmp`, `/` root) |
+| `z` | Jump to one of your most used folders |
 | `m<a-z>` / `'<a-z>` | Save / jump to persistent bookmark |
 | `t` / `x` / `[` `]` / `1`–`9` | New / close / switch tabs |
 | `.` / `s` / `r` | Toggle dotfiles / cycle sort (`name`, `size`, `mtime`) / reload |
 | `Space` / `v` | Toggle mark / clear marks |
 | `e` / `S` / `Ctrl-z` | Open in `$EDITOR` / drop to `$SHELL` / suspend |
+| `o` | Open in the desktop's default app (`$OPENER`, else `xdg-open` or `open`) |
 | `yy` / `dd` / `p` | Yank for copy / cut for move / confirm paste |
 | `yp` / `yn` | Copy path / filename to clipboard (OSC 52 with mux passthrough) |
-| `a` / `R` / `D` | Create (`dir/` for folder) / rename / confirm FreeDesktop Trash |
+| `a` / `R` / `D` | Create (`dir/` for folder) / rename, or edit all marked names / confirm FreeDesktop Trash |
+| `u` | Undo the last trash, move, or rename |
 | `~` / `-` | Jump to home / previous directory |
 | `?` | Toggle in-app keybinding help |
 | `q` | Quit, once any running copy is done |

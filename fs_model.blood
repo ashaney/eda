@@ -75,7 +75,7 @@ pub fn Listing.item(l: Listing, i: u64) -> Item {
 }
 
 @derive(Copy, Eq, Show)
-pub enum PreviewKind { Empty, Dir, Text, Markdown, Binary, Error }
+pub enum PreviewKind { Empty, Dir, Text, Markdown, Image, Binary, Error }
 
 pub struct Preview {
     pub path: str
@@ -84,8 +84,13 @@ pub struct Preview {
     pub summary: str
     pub lines: Vec<str>
     pub dir_items: Listing
+    /// The picture for `Image`, with one pixel for each of a cell's 2 x 4 dots.
+    pub picture: image.Image
     pub render_width: u64
+    pub render_rows: u64
 }
+
+priv fn no_picture() -> image.Image { image.Image { w: 0, h: 0, pixels: [] } }
 
 pub fn empty_preview() -> Preview {
     Preview {
@@ -95,7 +100,9 @@ pub fn empty_preview() -> Preview {
         summary: "",
         lines: [],
         dir_items: empty_listing(),
+        picture: no_picture(),
         render_width: 0,
+        render_rows: 0,
     }
 }
 
@@ -107,6 +114,7 @@ pub struct PreviewJob {
     pub show_hidden: bool
     pub sort: SortMode
     pub width: u64
+    pub rows: u64
 }
 
 pub struct GitInfo {
@@ -684,7 +692,11 @@ priv fn has_nul(bytes: [u8]) -> bool {
 
 /// Reads at most `cap` bytes from the beginning of a regular file without failing on large files
 /// and without blocking on FIFOs/devices.
-priv fn read_prefix_fd(move fd: std.os.Fd, cap: u64) -> Result<(std.bytes.Bytes, u64), str> needs { std.sys.Fs } {
+priv fn read_prefix(path: str, cap: u64) -> Result<(std.bytes.Bytes, u64), str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open_os(os_path(path), std.sys.OpenHow.ReadNonBlock)) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("unreadable or special file"),
+    }
     defer std.sys.Fs.close_quiet(move fd)
     let st = match (try std.sys.Fs.stat_fd(fd)) {
         .Ok(s) => s,
@@ -697,7 +709,7 @@ priv fn read_prefix_fd(move fd: std.os.Fd, cap: u64) -> Result<(std.bytes.Bytes,
     let to_read = std.num.min(st.len, cap)
     let offset: u64 = 0
     while offset < to_read {
-        let chunk = std.num.min(16384u64, to_read - offset)
+        let chunk = std.num.min(1_048_576u64, to_read - offset)
         let got = match (try std.sys.Fs.read_at(fd, offset, chunk, mut buf)) {
             .Ok(n) => n,
             .Err(_) => return .Err("read error"),
@@ -735,87 +747,180 @@ priv fn split_preview_lines(s: str, max_lines: u64) -> (Vec<str>, bool) {
     (out, more)
 }
 
-pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u64) -> Preview needs { std.sys.Fs, RawFs } {
+pub fn load_preview(job: PreviewJob) -> Preview needs { std.sys.Fs, RawFs } {
+    let p = empty_preview()
+    p.path = job.item.path.clone()
+    p.render_width = job.width
+    p.render_rows = job.rows
+    fill_preview(mut p, job)
+    p
+}
+
+priv fn fill_preview(mut p: Preview, job: PreviewJob) needs { std.sys.Fs, RawFs } {
+    let item = job.item
     if item.is_dir {
-        let (children, err) = list_directory(item.path, show_hidden, sort)
-        if !err.is_empty() {
-            return Preview { path: item.path.clone(), kind: PreviewKind.Error, lang: "", summary: err, lines: [], dir_items: empty_listing(), render_width: preview_w }
-        }
-        let summary = "${children.len()} items"
-        return Preview { path: item.path.clone(), kind: PreviewKind.Dir, lang: "", summary, lines: [], dir_items: children, render_width: preview_w }
+        let (children, err) = list_directory(item.path, job.show_hidden, job.sort)
+        p.kind = if err.is_empty() { PreviewKind.Dir } else { PreviewKind.Error }
+        p.summary = if err.is_empty() { "${children.len()} items" } else { err }
+        p.dir_items = children
+        return
     }
 
-    let fd = match (try std.sys.Fs.open_os(os_path(item.path), std.sys.OpenHow.ReadNonBlock)) {
-        .Ok(f) => f,
-        .Err(_) => {
-            return Preview {
-                path: item.path.clone(),
-                kind: PreviewKind.Error,
-                lang: "",
-                summary: "unreadable or special file (${human_size(item.size)})",
-                lines: [],
-                dir_items: empty_listing(),
-                render_width: preview_w,
-            }
-        },
-    }
-    let cap: u64 = 49152
-    let (raw, real_len) = match read_prefix_fd(move fd, cap) {
+    let (raw, real_len) = match read_prefix(item.path, 49152) {
         .Ok(pair) => pair,
         .Err(why) => {
-            return Preview {
-                path: item.path.clone(),
-                kind: PreviewKind.Error,
-                lang: "",
-                summary: "$why (${human_size(item.size)})",
-                lines: [],
-                dir_items: empty_listing(),
-                render_width: preview_w,
-            }
+            p.kind = PreviewKind.Error
+            p.summary = "$why (${human_size(item.size)})"
+            return
         },
     }
     if raw.is_empty() {
-        return Preview { path: item.path.clone(), kind: PreviewKind.Empty, lang: "", summary: "(empty file)", lines: [], dir_items: empty_listing(), render_width: preview_w }
+        p.summary = "(empty file)"
+        return
     }
+    if looks_like_picture(raw.view_of()) && load_picture(mut p, job) { return }
+    p.kind = PreviewKind.Binary
     if has_nul(raw.view_of()) {
-        return Preview {
-            path: item.path.clone(),
-            kind: PreviewKind.Binary,
-            lang: "",
-            summary: "binary file · ${human_size(real_len)}",
-            lines: [],
-            dir_items: empty_listing(),
-            render_width: preview_w,
-        }
+        p.summary = "binary file · ${human_size(real_len)}"
+        return
     }
-    let byte_trunc = real_len > cap
+    let byte_trunc = real_len > raw.len()
     let .Some(text) = decode_prefix_utf8(raw.view_of(), byte_trunc) else {
-        return Preview {
-            path: item.path.clone(),
-            kind: PreviewKind.Binary,
-            lang: "",
-            summary: "non-UTF-8 data · ${human_size(real_len)}",
-            lines: [],
-            dir_items: empty_listing(),
-            render_width: preview_w,
+        p.summary = "non-UTF-8 data · ${human_size(real_len)}"
+        return
+    }
+
+    let is_md = is_markdown_name(item.name)
+    if is_md { p.render_width = if job.width > 4 { job.width - 2 } else { 40 } }
+    let (lines, line_trunc) = split_preview_lines(if is_md { md.to_ansi(text, p.render_width) } else { text }, 260)
+    let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
+    p.kind = if is_md { PreviewKind.Markdown } else { PreviewKind.Text }
+    p.lang = if is_md { "md" } else { detect_lang(item.name) }
+    p.summary = if is_md { "markdown · ${human_size(real_len)}$note" }
+        else { "${if p.lang.is_empty() { "" } else { "${p.lang} · " }}${lines.len()} lines · ${human_size(real_len)}$note" }
+    p.lines = lines
+}
+
+// ---------- Pictures ----------
+
+/// Larger files are described but not drawn.
+priv const MAX_PICTURE_BYTES: u64 = 67_108_864
+/// A PNG this size takes 128 MB while it is decoded. JPEGs decode at a fraction of their size.
+priv const MAX_PIXELS: u64 = 32_000_000
+priv const MAX_JPEG_PIXELS: u64 = 120_000_000
+
+/// Checks the first bytes, so a picture is found whatever its name says.
+priv fn looks_like_picture(b: [u8]) -> bool {
+    b.starts_with(b"\x89PNG") || b.starts_with(b"\xFF\xD8\xFF") || b.starts_with(b"GIF8") || b.starts_with(b"BM") ||
+        b.starts_with(b"qoif") || b.starts_with(b"P6") || (b.len() > 12 && b.starts_with(b"RIFF") && b[8..12].eq(b"WEBP"))
+}
+
+/// Decodes the picture at `job.item` to fit the preview pane. Answers false when it is not one.
+priv fn load_picture(mut p: Preview, job: PreviewJob) -> bool needs { std.sys.Fs } {
+    let .Ok((raw, real_len)) = read_prefix(job.item.path, MAX_PICTURE_BYTES) else { return false }
+    let bytes = raw.view_of()
+    let is_jpeg = bytes.starts_with(b"\xFF\xD8\xFF")
+    let caps = image.Caps { max_pixels: if is_jpeg { MAX_JPEG_PIXELS } else { MAX_PIXELS } }
+    let head = match (try image.inspect(bytes, caps)) {
+        .Ok(h) => h,
+        .Err(image.Error.PixelLimit { w, h }) => {
+            p.kind = PreviewKind.Binary
+            p.summary = "picture · ${w}×$h · ${human_size(real_len)} (too large to draw)"
+            return true
+        },
+        .Err(_) => return false,
+    }
+    let turn = if is_jpeg { exif_turn(bytes) } else { 1u16 }
+    let sideways = turn >= 5
+    let w = if sideways { head.h } else { head.w }
+    let h = if sideways { head.w } else { head.h }
+    let (tw, th) = fit_picture(w, h, job.width, job.rows)
+    let (sw, sh) = if sideways { (th, tw) } else { (tw, th) }
+    let small = try {
+        let full = if is_jpeg {
+            let scale: u32 = 1
+            while scale < 8 && (head.w * scale / 8 < sw || head.h * scale / 8 < sh) { scale *= 2 }
+            image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale })?
+        } else {
+            image.decode(bytes, caps)?
+        }
+        image.resample(full, sw, sh, if sw > head.w { image.Filter.Nearest } else { image.Filter.Box })?
+    } catch {
+        _ => return false,
+    }
+    let kind = tail_owned(head.format.mime(), 6)
+    p.kind = PreviewKind.Image
+    p.summary = "$kind · ${w}×$h · ${human_size(real_len)}"
+    p.picture = turned(small, turn)
+    true
+}
+
+/// The largest size with the shape of `w` x `h` that fits `cols` x `rows` cells of 2 x 4 dots.
+/// Icons grow to at most four times their size.
+priv fn fit_picture(w: u32, h: u32, cols: u64, rows: u64) -> (u32, u32) {
+    let max_w = std.num.min(std.num.max(cols, 1) * 2, w.to_u64() * 4)
+    let max_h = std.num.min(std.num.max(rows, 1) * 4, h.to_u64() * 4)
+    let by_h = w.to_u64() * max_h / h.to_u64()
+    let (fw, fh) = if by_h <= max_w { (by_h, max_h) } else { (max_w, h.to_u64() * max_w / w.to_u64()) }
+    (std.num.max(fw, 1).to_u32(), std.num.max(fh, 1).to_u32())
+}
+
+/// How a camera was held, from the EXIF block of a JPEG: 1 is upright, 5 to 8 are on their side.
+priv fn exif_turn(b: [u8]) -> u16 {
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xFF && b[at + 1] != 0xDA {
+        let len = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        let end = at + 2 + len
+        if end > b.len() || len < 2 { return 1 }
+        if b[at + 1] == 0xE1 && len >= 16 && b[at + 4..at + 10].eq(b"Exif\0\0") {
+            let t = b[at + 10..end]
+            let little = t[0] == 'I'
+            let dir = exif_num(t, 4, 4, little)
+            if dir + 2 > t.len() { return 1 }
+            for i in 0..exif_num(t, dir, 2, little) {
+                let entry = dir + 2 + i * 12
+                if entry + 12 > t.len() { return 1 }
+                if exif_num(t, entry, 2, little) == 0x0112 {
+                    let v = exif_num(t, entry + 8, 2, little)
+                    return if v >= 1 && v <= 8 { v.to_u16() } else { 1 }
+                }
+            }
+            return 1
+        }
+        at = end
+    }
+    1
+}
+
+priv fn exif_num(b: [u8], at: u64, n: u64, little: bool) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + b[at + (if little { n - 1 - i } else { i })].to_u64() }
+    v
+}
+
+/// Turns or mirrors a picture upright.
+priv fn turned(move src: image.Image, turn: u16) -> image.Image {
+    if turn == 1 { return src }
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let (w, h) = if turn >= 5 { (sh, sw) } else { (sw, sh) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match turn {
+                2 => (sw - 1 - x, y),
+                3 => (sw - 1 - x, sh - 1 - y),
+                4 => (x, sh - 1 - y),
+                5 => (y, x),
+                6 => (y, sh - 1 - x),
+                7 => (sw - 1 - y, sh - 1 - x),
+                _ => (sw - 1 - y, x),
+            }
+            let at = (sy * sw + sx) * 4
+            for i in 0..4u64 { out.push(src.pixels[at + i]) }
         }
     }
-
-    if is_markdown_name(item.name) {
-        let w = if preview_w > 4 { preview_w - 2 } else { 40 }
-        let rendered = md.to_ansi(text, w)
-        let (lines, line_trunc) = split_preview_lines(rendered, 260)
-        let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
-        let summary = "markdown · ${human_size(real_len)}$note"
-        return Preview { path: item.path.clone(), kind: PreviewKind.Markdown, lang: "md", summary, lines, dir_items: empty_listing(), render_width: w }
-    }
-
-    let (lines, line_trunc) = split_preview_lines(text, 260)
-    let lang = detect_lang(item.name)
-    let prefix = if lang.is_empty() { "" } else { "$lang · " }
-    let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
-    let summary = "$prefix${lines.len()} lines · ${human_size(real_len)}$note"
-    Preview { path: item.path.clone(), kind: PreviewKind.Text, lang, summary, lines, dir_items: empty_listing(), render_width: preview_w }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
 }
 
 /// Walks subtree under `root` (respecting `.gitignore`, capped at `max_files`) for fuzzy jump.
@@ -1542,15 +1647,142 @@ pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_di
     BatchResult { succeeded, dests, failed, last_err }
 }
 
+/// Moves each of `from` to the path at the same position in `to`. Items may trade names.
+pub fn move_all(from: Vec<str>, to: Vec<str>, protected_dirs: Vec<str>, progress: CopyProgress) -> BatchResult needs { std.sys.Fs, RawFs } {
+    let succeeded: Vec<str> = []
+    let dests: Vec<str> = []
+    let failed: Vec<str> = []
+    let last_err = ""
+    let sources: Map<str, bool> = Map.new()
+    for f in from { sources.insert(f.clone(), true) }
+    let trading = false
+    for i in 0..from.len() {
+        if to[i] != from[i] && sources.contains(to[i]) { trading = true }
+    }
+    // When names are traded, everything first moves to a name of its own, which frees them all.
+    let (pid, nonce) = std.sys.Fs.temp_seed("eda")
+    let now_at: Vec<str> = []
+    for i in 0..from.len() {
+        let aside = join_path(parent_of(from[i]), ".eda-rename-$pid-$nonce-$i")
+        if trading && !is_protected_path(from[i], protected_dirs) && move_entry_safe(from[i], aside, progress) is .Ok(_) {
+            now_at.push(aside)
+        } else {
+            now_at.push(from[i].clone())
+        }
+    }
+    for i in 0..from.len() {
+        let _ = progress.item.fetch_add(1, std.sync.Ordering.Relaxed)
+        let folder = parent_of(to[i])
+        let res: Result<(), str> = if progress.stopped() {
+            .Err("stopped")
+        } else if is_protected_path(now_at[i], protected_dirs) {
+            .Err("refusing to move protected directory '${base_name_of(from[i])}'")
+        } else if !((try std.sys.Fs.exists_os(os_path(folder))) is .Ok(true)) {
+            .Err("cannot move '${base_name_of(to[i])}': $folder is gone")
+        } else {
+            move_entry_safe(now_at[i], to[i], progress)
+        }
+        match res {
+            .Ok(_) => { succeeded.push(from[i].clone()); dests.push(to[i].clone()) },
+            .Err(why) => {
+                failed.push(from[i].clone())
+                last_err = why
+                if now_at[i] != from[i] && move_entry_safe(now_at[i], from[i], progress) is .Err(_) {
+                    last_err = "'${base_name_of(from[i])}' is now named '${base_name_of(now_at[i])}': $last_err"
+                }
+            },
+        }
+    }
+    BatchResult { succeeded, dests, failed, last_err }
+}
+
+/// Puts trashed or moved items back where they were, dropping the records the trash kept of them.
+priv fn restore_entries(from: Vec<str>, to: Vec<str>, trash_root: str, protected_dirs: Vec<str>, progress: CopyProgress) -> BatchResult needs { std.sys.Fs, RawFs } {
+    let res = move_all(from, to, protected_dirs, progress)
+    let files_dir = join_path(trash_root, "files")
+    for p in res.succeeded {
+        if parent_of(p) == files_dir { cleanup_file(join_path(join_path(trash_root, "info"), "${base_name_of(p)}.trashinfo")) }
+    }
+    res
+}
+
+/// Changes the names of `paths` to `names`, one for one, or changes none of them when any name
+/// would not work.
+pub fn rename_many(paths: Vec<str>, names: Vec<str>, protected_dirs: Vec<str>) -> Result<BatchResult, str> needs { std.sys.Fs, RawFs } {
+    if names.len() != paths.len() {
+        return .Err("nothing renamed: ${paths.len()} items but ${names.len()} names")
+    }
+    let sources: Map<str, bool> = Map.new()
+    for p in paths { sources.insert(p.clone(), true) }
+    let from: Vec<str> = []
+    let to: Vec<str> = []
+    let wanted: Map<str, bool> = Map.new()
+    for i in 0..paths.len() {
+        let dst = join_path(parent_of(paths[i]), names[i])
+        if wanted.contains(dst) { return .Err("nothing renamed: two items would be named '${names[i]}'") }
+        wanted.insert(dst.clone(), true)
+        if dst == paths[i] { continue }
+        if !is_valid_single_name(names[i]) { return .Err("nothing renamed: invalid name '${names[i]}'") }
+        if !sources.contains(dst) && !((try std.sys.Fs.exists_os(os_path(dst))) is .Ok(false)) {
+            return .Err("nothing renamed: '${names[i]}' already exists")
+        }
+        from.push(paths[i].clone())
+        to.push(dst)
+    }
+    .Ok(move_all(from, to, protected_dirs, CopyProgress.new()))
+}
+
+/// Writes the names of `paths` to a new private file, one per line, and returns its path.
+pub fn write_name_list(paths: Vec<str>, tmp_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let body = std.bytes.Bytes.new()
+    for p in paths {
+        let name = raw_bytes(base_name_of(p))
+        if name.view_of().find_byte(0, name.len(), '\n') < name.len() { return .Err("cannot edit a name that holds a line break") }
+        body.push_bytes(name.view_of())
+        body.push_str("\n")
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("eda")
+    let list = join_path(tmp_dir, "eda-rename-$pid-$nonce.txt")
+    let fd = match (try std.sys.Fs.open_mode_os(os_path(list), std.sys.OpenHow.CreateNew, 0o600)) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("cannot write to $tmp_dir"),
+    }
+    let ok = (try std.sys.Fs.write_all(fd, body.view_of())) is .Ok(_)
+    std.sys.Fs.close_quiet(move fd)
+    if ok { return .Ok(list) }
+    cleanup_file(list)
+    .Err("cannot write to $tmp_dir")
+}
+
+/// Reads the names back and deletes the file.
+pub fn take_name_list(list: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let found = try std.sys.Fs.read(list)
+    cleanup_file(list)
+    let .Ok(body) = found else { return names }
+    let b = body.view_of()
+    let at: u64 = 0
+    while at < b.len() {
+        let end = b.find_byte(at, b.len(), '\n')
+        let stop = if end > at && b[end - 1] == '\r' { end - 1 } else { end }
+        names.push(name_from_bytes(b[at..stop]))
+        at = end + 1
+    }
+    while !names.is_empty() && names[names.len() - 1].is_empty() { let _ = try names.pop() }
+    names
+}
+
 // ---------- Jobs ----------
 
 @derive(Copy, Eq, Show)
-pub enum JobKind { Copy, Move, Trash }
+pub enum JobKind { Copy, Move, Trash, Undo }
 
-/// A confirmed paste or trash, with everything a worker thread needs to run it.
+/// A paste, trash or undo, with everything a worker thread needs to run it.
 pub struct Job {
     pub kind: JobKind
     pub paths: Vec<str>
+    /// For `Undo`: where each of `paths` goes back to.
+    pub back_to: Vec<str>
     /// The folder to paste into, or the trash.
     pub dest: str
     pub now_ns: i64
@@ -1562,6 +1794,7 @@ pub fn Job.run(j: Job, progress: CopyProgress) -> BatchResult needs { std.sys.Fs
         JobKind.Copy => paste_entries(j.paths, j.dest, false, j.protected, progress),
         JobKind.Move => paste_entries(j.paths, j.dest, true, j.protected, progress),
         JobKind.Trash => trash_entries(j.paths, j.dest, j.now_ns, j.protected, progress),
+        JobKind.Undo => restore_entries(j.paths, j.back_to, j.dest, j.protected, progress),
     }
 }
 
@@ -1581,12 +1814,82 @@ priv fn device_of(path: str) -> u64 needs { std.sys.Fs } {
 /// Whether the job stays on one disk and so only renames, which is too quick to need a worker.
 pub fn Job.is_quick(j: Job) -> bool needs { std.sys.Fs } {
     if j.kind is JobKind.Copy { return false }
-    let dev = device_of(j.dest)
-    for p in j.paths {
+    for i in 0..j.paths.len() {
+        let dest = if j.kind is JobKind.Undo { parent_of(j.back_to[i]) } else { j.dest.clone() }
         // The item sits on its folder's disk, even when it is a symlink to another one.
-        if device_of(parent_of(p)) != dev { return false }
+        if device_of(parent_of(j.paths[i])) != device_of(dest) { return false }
     }
     true
+}
+
+// ---------- Most used folders ----------
+
+@derive(Copy)
+pub struct Visit {
+    pub count: u64
+    pub last_s: i64
+}
+
+/// Keeps the file small enough to read and rank between two key presses.
+priv const MAX_VISITS: u64 = 300
+
+/// Frequent and recent folders rank first, the way `zoxide` scores them.
+priv fn Visit.weight(v: Visit, now_s: i64) -> u64 {
+    let age = now_s - v.last_s
+    v.count * (if age < 3600 { 16 } else if age < 86_400 { 8 } else if age < 604_800 { 2 } else { 1 })
+}
+
+pub fn add_visits(mut all: Map<str, Visit>, dirs: Vec<str>, now_ns: i64) {
+    for d in dirs {
+        let old = match all.get_cloned(d) { .Some(v) => v.count, .None => 0 }
+        all.insert(d.clone(), Visit { count: old + 1, last_s: now_ns / 1_000_000_000 })
+    }
+}
+
+/// The folders in `all`, best first.
+pub fn rank_visits(all: Map<str, Visit>, now_ns: i64) -> Vec<str> {
+    let ranked: Vec<(u64, str)> = []
+    for d in all.keys_view() {
+        if all.get_cloned(d) is .Some(v) { ranked.push((v.weight(now_ns / 1_000_000_000), d.clone())) }
+    }
+    ranked.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<str> = []
+    for r in move ranked { out.push(r.1) }
+    out
+}
+
+/// Reads `count, last visit in seconds, folder` lines.
+pub fn load_visits(path: str) -> Map<str, Visit> needs { std.sys.Fs } {
+    let out: Map<str, Visit> = Map.new()
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = found else { return out }
+    for line in text.lines() {
+        let .Ok(a) = (try line.split_once("\t")) else { continue }
+        let .Ok(b) = (try a.after.split_once("\t")) else { continue }
+        let count_opt: Option<u64> = try std.text.parse_u64(a.before)
+        let .Some(count) = count_opt else { continue }
+        let last_opt: Option<u64> = try std.text.parse_u64(b.before)
+        let .Some(last) = last_opt else { continue }
+        if b.after.starts_with("/") { out.insert(b.after, Visit { count, last_s: last.to_i64() }) }
+    }
+    out
+}
+
+pub fn save_visits(path: str, all: Map<str, Visit>, now_ns: i64) -> bool needs { std.sys.Fs } {
+    let total: u64 = 0
+    for v in all.values_view() { total += v.count }
+    // Halving now and then lets folders that fell out of use make room.
+    let shrink: u64 = if total > 5000 { 2 } else { 1 }
+    let body = ""
+    let kept: u64 = 0
+    for d in rank_visits(all, now_ns) {
+        let .Some(v) = all.get_cloned(d) else { continue }
+        if kept == MAX_VISITS || v.count < shrink || d.contains("\n") { continue }
+        body.push("${v.count / shrink}\t${v.last_s}\t$d\n")
+        kept += 1
+    }
+    if (try std.sys.Fs.make_dir_all(parent_of(path))) is .Err(_) { return false }
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())) is .Ok(_)
 }
 
 /// Persists single-letter bookmarks (`k\tpath`) in `$XDG_STATE_HOME/eda/bookmarks` or `~/.local/state/eda/bookmarks`.

@@ -17,8 +17,11 @@ Options:
 
 Keys (press ? inside eda for the full sheet):
   j/k h/l   navigate    f / Ctrl-p  recursive fuzzy jump    /  filter dir
-  g <key>   quick jump  m<k> / '<k> persistent bookmarks    t  tabs (1-9, x)
-  e / S     $$EDITOR/$$SHELL  yy/dd/p copy/move  a/R/D create/rename/trash
+  g <key>   quick jump  z  most used folders                t  tabs (1-9, x)
+  m<k> '<k> bookmarks   e / S / o   $$EDITOR / $$SHELL / default app
+  yy/dd/p   copy/move   a/R/D       create/rename/trash     u  undo
+
+Environment: EDITOR, SHELL, OPENER (command for 'o', default xdg-open or open)
 """
 
 priv const INIT_BASH: str = """
@@ -214,6 +217,7 @@ priv fn run_external(action: ExternalAction) -> str needs { std.sys.Env, std.sys
     }
     match action {
         ExternalAction.None => "",
+        ExternalAction.Rename { .. } => "",
         ExternalAction.Suspend => {
             let pid = std.sys.Process.pid().to_u64()
             match (try std.sys.Process.kill(pid, std.os.SIGTSTP)) {
@@ -245,6 +249,38 @@ priv fn run_external(action: ExternalAction) -> str needs { std.sys.Env, std.sys
     }
 }
 
+/// Lets the user edit the names of `paths` as a list, then renames them to match.
+priv fn rename_in_editor(mut b: Browser, paths: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, RawFs } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let list = match write_name_list(paths, tmp) { .Ok(p) => p, .Err(why) => return why }
+    let err = run_external(ExternalAction.Edit { path: list.clone() })
+    let names = take_name_list(list)
+    if err.is_empty() { b.rename_marked(paths, names) }
+    err
+}
+
+/// Opens `path` in the app the desktop picks for it and returns what the status bar should say.
+priv fn open_default(path: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let custom = std.sys.Env.var("OPENER") ?? ""
+    let opener = if !custom.is_empty() { custom } else if std.os.linux() { "xdg-open" } else { "open" }
+    let desktop = "${std.sys.Env.var("DISPLAY") ?? ""}${std.sys.Env.var("WAYLAND_DISPLAY") ?? ""}"
+    if custom.is_empty() && std.os.linux() && desktop.is_empty() { return "no desktop session to open files in" }
+    // The shell leaves the opener running and returns, so a slow app cannot hold up the screen.
+    let script = "command -v \"$$1\" >/dev/null 2>&1 || exit 127; nohup \"$$1\" \"$$2\" </dev/null >/dev/null 2>&1 &"
+    let argv: Vec<std.bytes.Bytes> = [raw_bytes("sh"), raw_bytes("-c"), raw_bytes(script), raw_bytes("sh"), raw_bytes(opener), raw_bytes(path)]
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    match (try std.sys.run_raw_inherit(std.sys.RawCommand { argv, cwd: "/" }, opts)) {
+        .Ok(std.sys.Exit.Code { code: 0 }) => "opening ${base_name_of(path)}",
+        _ => "cannot find $opener",
+    }
+}
+
 priv fn paste_from_rx(u: terminal.Screen, span: std.bytes.Span) -> str {
     let raw = u.rx.view_of()
     let lo = span.off.to_u64()
@@ -260,7 +296,7 @@ priv fn paste_from_rx(u: terminal.Screen, span: std.bytes.Span) -> str {
 pub enum Reply {
     GitStatus { dir: str, info: GitInfo },
     Loaded { stamp: u64, preview: Preview },
-    JobDone { result: BatchResult },
+    JobDone { job: Job, result: BatchResult },
 }
 
 /// How long a frame waits for its preview. Most load faster, which saves drawing the frame twice.
@@ -282,7 +318,7 @@ priv fn preview_worker(req: std.sync.Channel<PreviewJob>, res: std.sync.Channel<
     loop {
         let job = try { req.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         while req.try_recv() is .Ok(newer) { job = newer }
-        let preview = load_preview(job.item, job.show_hidden, job.sort, job.width)
+        let preview = load_preview(job)
         let _ = res.try_send(Reply.Loaded { stamp: job.stamp, preview })
         let _ = waker.wake()
     }
@@ -292,7 +328,8 @@ priv fn preview_worker(req: std.sync.Channel<PreviewJob>, res: std.sync.Channel<
 priv fn job_worker(req: std.sync.Channel<Job>, res: std.sync.Channel<Reply>, progress: CopyProgress, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys, RawFs } {
     loop {
         let job = try { req.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let _ = res.try_send(Reply.JobDone { result: job.run(progress) })
+        let result = job.run(progress)
+        let _ = res.try_send(Reply.JobDone { job, result })
         let _ = waker.wake()
     }
 }
@@ -328,7 +365,7 @@ priv fn run_session_once(
     res: std.sync.Channel<Reply>,
     mut watch: FolderWatch,
 ) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, RawFs
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, RawFs
 } {
     let hopts = terminal.HostOptions { mouse: true, kitty: true, probes: true, inline: 0 }
     let h = terminal.host_open_fds(tty_fd, tty_fd, hopts)
@@ -363,8 +400,9 @@ priv fn run_session_once(
         }
         // Compute layout and refresh width-dependent previews BEFORE drawing.
         let pre_lay = compute_layout(u.cols.to_u64(), u.rows.to_u64())
-        if pre_lay.preview_w > 0 && b.preview_width != pre_lay.preview_w {
+        if pre_lay.preview_w > 0 {
             b.preview_width = pre_lay.preview_w
+            b.preview_rows = pre_lay.preview_h
         }
         if !b.git_want.is_empty() {
             let dir = std.mem.replace(mut b.git_want, "")
@@ -379,9 +417,11 @@ priv fn run_session_once(
             if threaded {
                 let _ = job_req.try_send(job)
             } else {
-                b.job_result = .Some(job.run(progress))
+                let result = job.run(progress)
+                b.job_result = .Some((job, result))
             }
         }
+        if !b.open_want.is_empty() { b.status_msg = open_default(std.mem.replace(mut b.open_want, "")) }
         if !threaded {
             b.refresh_preview()
         } else if b.next_preview() is .Some(job) {
@@ -393,7 +433,7 @@ priv fn run_session_once(
             match reply {
                 Reply.GitStatus { dir, info } => b.show_git(dir, info),
                 Reply.Loaded { stamp, preview } => b.show_preview(stamp, preview),
-                Reply.JobDone { result } => { b.job_result = .Some(result) },
+                Reply.JobDone { job, result } => { b.job_result = .Some((job, result)) },
             }
         }
         b.settle_job()
@@ -447,6 +487,8 @@ priv fn run_session_once(
             b.cancelled = true
             break
         }
+        // The wait may have been long, and trash dates and folder visits go by this.
+        b.now_ns = std.sys.Clock.wall().ns
         u.keys_from_host(h)
         let chunk_len = n.to_u64()
         let first = true
@@ -527,13 +569,26 @@ priv fn run_tui(mut b: Browser, opts: Options) -> u8 needs {
             if code != 0 { break }
             if !(b.external is ExternalAction.None) {
                 let act = std.mem.replace(mut b.external, ExternalAction.None)
-                let err = run_external(act)
-                let cur = match b.current_item() { .Some(it) => it.name, .None => "" }
-                let _ = b.reload(cur)
+                let err = match act {
+                    ExternalAction.Rename { paths } => rename_in_editor(mut b, paths),
+                    other => {
+                        let why = run_external(other)
+                        let cur = match b.current_item() { .Some(it) => it.name, .None => "" }
+                        let _ = b.reload(cur)
+                        why
+                    },
+                }
                 if !err.is_empty() { b.status_msg = err }
             } else {
                 break
             }
+        }
+        let visits_file = b.visits_file()
+        b.note_visit()
+        if !b.read_only && !visits_file.is_empty() && !b.visits.is_empty() {
+            let all = load_visits(visits_file)
+            add_visits(mut all, b.visits, b.now_ns)
+            let _ = save_visits(visits_file, all, b.now_ns)
         }
         // Wait for a job to stop and remove the item it had half copied. One that never reached the
         // worker has nothing to stop.

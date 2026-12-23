@@ -99,14 +99,6 @@ pub fn compute_layout(cols: u64, rows: u64) -> Layout {
     }
 }
 
-priv fn shorten_home(path: str, home: str) -> str {
-    if !home.is_empty() && path == home { return "~" }
-    if !home.is_empty() && path.starts_with("$home/") {
-        return "~${tail_owned(path, home.len())}"
-    }
-    path.clone()
-}
-
 priv fn item_style(c: Palette, it: Item, selected: bool) -> terminal.Style {
     let bg = if selected { c.sel_bg } else { terminal.Color.Default }
     let fg = if it.is_dir {
@@ -395,6 +387,69 @@ priv fn draw_syntax_preview(mut g: terminal.Grid, c: Palette, x: u64, y0: u64, w
     }
 }
 
+/// Draws a picture with two colours to a cell: its 2 x 4 dots split at the middle of whichever
+/// channel varies most. Where the terminal has only quarter blocks, dots are averaged in pairs first.
+priv fn draw_picture(mut g: terminal.Grid, x: u64, y: u64, cols: u64, rows: u64, pic: image.Image, ground: u32) {
+    let w = pic.w.to_u64()
+    let h = pic.h.to_u64()
+    let back: [i32; 3] = [((ground >> 16) & 255).to_i32(), ((ground >> 8) & 255).to_i32(), (ground & 255).to_i32()]
+    let fine = g.glyphs is terminal.Glyphs.Octant
+    for cy in 0..std.num.min(rows, (h + 3) / 4) {
+        for cx in 0..std.num.min(cols, (w + 1) / 2) {
+            // Mix each dot with the terminal's background. Dots past the edge are all background.
+            let dots: [i32; 24] = [0; 24]
+            for i in 0..8u64 {
+                let px = cx * 2 + i % 2
+                let py = cy * 4 + i / 2
+                let at = (py * w + px) * 4
+                let inside = px < w && py < h
+                let alpha: i32 = if inside { pic.pixels[at + 3].to_i32() } else { 0 }
+                for ch in 0..3u64 {
+                    let ink: i32 = if inside { pic.pixels[at + ch].to_i32() } else { 0 }
+                    dots[i * 3 + ch] = (ink * alpha + back[ch] * (255 - alpha)) / 255
+                }
+            }
+            if !fine {
+                for i in 0..12u64 {
+                    let a = (i / 6) * 12 + i % 6
+                    let mid = (dots[a] + dots[a + 6]) / 2
+                    dots[a] = mid
+                    dots[a + 6] = mid
+                }
+            }
+            let split: u64 = 0
+            let widest: i32 = -1
+            let middle: i32 = 0
+            for ch in 0..3u64 {
+                let lo: i32 = 255
+                let hi: i32 = 0
+                for i in 0..8u64 {
+                    lo = std.num.min(lo, dots[i * 3 + ch])
+                    hi = std.num.max(hi, dots[i * 3 + ch])
+                }
+                if hi - lo > widest { widest = hi - lo; split = ch; middle = (hi + lo) / 2 }
+            }
+            let mask: u8 = 0
+            let sums: [i32; 6] = [0; 6]
+            let count: [i32; 2] = [0; 2]
+            for i in 0..8u64 {
+                let on: u64 = if dots[i * 3 + split] > middle { 1 } else { 0 }
+                if on == 1 { mask |= 1u8 << i.to_u8() }
+                count[on] += 1
+                for ch in 0..3u64 { sums[on * 3 + ch] += dots[i * 3 + ch] }
+            }
+            let bg = mean_color(sums, count, 0)
+            let fg = if mask == 0 { bg } else { mean_color(sums, count, 1) }
+            terminal.put_octant(mut g, x + cx, y + cy, mask, terminal.style_fg_bg(fg, bg))
+        }
+    }
+}
+
+priv fn mean_color(sums: [i32; 6], count: [i32; 2], half: u64) -> terminal.Color {
+    let n = std.num.max(count[half], 1)
+    terminal.rgb((sums[half * 3] / n).to_u8(), (sums[half * 3 + 1] / n).to_u8(), (sums[half * 3 + 2] / n).to_u8())
+}
+
 /// Draws the top-bar breadcrumb and returns the absolute ending column.
 priv fn draw_breadcrumb(mut g: terminal.Grid, c: Palette, x0: u64, max_w: u64, cwd: str, home: str) -> u64 {
     if max_w == 0 { return x0 }
@@ -417,7 +472,31 @@ priv fn draw_breadcrumb(mut g: terminal.Grid, c: Palette, x0: u64, max_w: u64, c
     }
 }
 
-priv fn draw_fuzzy_overlay(mut g: terminal.Grid, c: Palette, b: Browser, cols: u64, rows: u64) {
+/// Draws one match with its matched letters picked out. A path too long for `w` loses its start,
+/// since its end tells files apart.
+priv fn draw_match(mut g: terminal.Grid, c: Palette, mut b: Browser, x: u64, y: u64, w: u64, line: str, st: terminal.Style) {
+    let hits = b.jump_hits(line)
+    let col = x
+    let at: u64 = 0
+    if std.text.str_width(line) > w {
+        while at < line.len() && std.text.str_width(line[at..line.len()]) + 1 > w {
+            at += 1
+            while at < line.len() && !line.is_char_boundary(at) { at += 1 }
+        }
+        col = terminal.put_str_clipped(mut g, col, y, w, "…", st)
+    }
+    let hit_st = terminal.style_full(c.vermilion, st.bg, terminal.ATTR_BOLD)
+    while at < line.len() {
+        let end = at + 1
+        while end < line.len() && (hits[end] == hits[at] || !line.is_char_boundary(end)) { end += 1 }
+        col = terminal.put_str_range(mut g, col, y, sat_sub(x + w, col), line, at, end, if hits[at] { hit_st } else { st })
+        at = end
+    }
+}
+
+/// Draws the jump panel. Where there is a preview pane it takes the place of the other two, so the
+/// highlighted match can be read; otherwise it floats in the middle.
+priv fn draw_fuzzy_overlay(mut g: terminal.Grid, c: Palette, mut b: Browser, lay: Layout, cols: u64, rows: u64) {
     let bot_y = sat_sub(rows, 1)
     // Compact bottom-bar fallback when terminal is too small for a centered modal.
     if cols < 30 || rows < 9 {
@@ -432,16 +511,18 @@ priv fn draw_fuzzy_overlay(mut g: terminal.Grid, c: Palette, b: Browser, cols: u
         terminal.set_cursor(mut g, std.num.min(end_c, sat_sub(cols, 1)), bot_y, true)
         return
     }
-    let bw = std.num.min(72u64, sat_sub(cols, 4))
-    let bh = std.num.min(18u64, sat_sub(rows, 4))
-    let bx = sat_sub(cols, bw) / 2
-    let by = sat_sub(rows, bh) / 2
-    let bg = c.popup_bg
+    let docked = lay.framed && lay.right_w > 0
+    let bw = if docked { lay.right_x } else { std.num.min(72u64, sat_sub(cols, 4)) }
+    let bh = if docked { rows - 2 } else { std.num.min(18u64, sat_sub(rows, 4)) }
+    let bx = if docked { 0 } else { sat_sub(cols, bw) / 2 }
+    let by = if docked { 1 } else { sat_sub(rows, bh) / 2 }
+    let bg = if docked { terminal.Color.Default } else { c.popup_bg }
     let area = ui.tokens.Area { x: bx.to_u16(), y: by.to_u16(), w: bw.to_u16(), h: bh.to_u16() }
     terminal.clear_rect(mut g, area, terminal.style_fg_bg(c.washi, bg))
     terminal.draw_box(mut g, area, terminal.Border.Rounded, terminal.style_fg_bg(c.vermilion, bg))
 
-    let title = jump_title(b.jump_matches.len(), b.jump_all.len(), b.jump_capped)
+    let title = if b.jump_folders { " most used folders (${b.jump_matches.len()}/${b.jump_all.len()}) " }
+        else { jump_title(b.jump_matches.len(), b.jump_all.len(), b.jump_capped) }
     let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), title, terminal.style_full(c.washi, bg, terminal.ATTR_BOLD))
 
     let py = by + 1
@@ -473,7 +554,7 @@ priv fn draw_fuzzy_overlay(mut g: terminal.Grid, c: Palette, b: Browser, cols: u
         if is_sel {
             let _ = terminal.put_str_clipped(mut g, bx + 2, ry, 1, "▸", terminal.style_full(c.vermilion, rbg, terminal.ATTR_BOLD))
         }
-        let _ = terminal.put_str_clipped(mut g, bx + 4, ry, sat_sub(bw, 6), path, rst)
+        draw_match(mut g, c, mut b, bx + 4, ry, sat_sub(bw, 6), path, rst)
     }
 }
 
@@ -529,24 +610,25 @@ priv fn draw_help_overlay(mut g: terminal.Grid, c: Palette, cols: u64, rows: u64
     terminal.draw_box(mut g, area, terminal.Border.Rounded, title_st)
     let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), " eda 枝  keys ", terminal.style_full(c.washi, bg, terminal.ATTR_BOLD))
 
-    let lines: [str; 17] = [
+    let lines: [str; 18] = [
         "j/k, Up/Down     move · G bottom · Ctrl-d/u half-page",
         "h/l, Left/Right  parent / enter dir · Enter edit/pick",
         "J / K            scroll preview pane",
-        "f / Ctrl-p       recursive fuzzy jump in subtree",
+        "f / Ctrl-p       fuzzy jump to a file below this folder",
+        "z                jump to one of your most used folders",
         "/                live fuzzy filter in current dir",
         "g <key>          quick jump (g/h/c/d/t/)",
         "m<a-z> / '<a-z>  save / jump to persistent bookmark",
         "t / x / [ ] / 1-9 new / close / switch tabs",
         ". / s / r        toggle dotfiles / sort / reload",
         "Space / v        toggle mark / clear marks",
+        "o                open in the desktop's default app",
         "e / S / Ctrl-z   open $$EDITOR / $$SHELL / suspend",
-        "yy / dd / p      yank copy / cut / confirm paste",
-        "yp / yn          copy path / name to clipboard (OSC52)",
-        "a / R / D        create (dir/) / rename / confirm trash",
-        "~ / -            home / previous directory",
-        "?                toggle this help",
-        "q / Esc          quit · Esc also stops a copy",
+        "yy / dd / p      copy / cut / paste · yp / yn path / name",
+        "a / D            create (dir/) / trash",
+        "R                rename · with marks, all in $$EDITOR",
+        "u                undo the last trash, move or rename",
+        "~ / - / q / Esc  home / back / quit · Esc stops a copy",
     ]
     let max_i = std.num.min(lines.len(), sat_sub(bh, 2))
     for i in 0..max_i {
@@ -583,7 +665,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
 
     let tab = b.tabs[b.active_tab]
     // Until the selected item's preview arrives, `tab.preview` still belongs to another item.
-    let loading = match b.current_item() { .Some(it) => tab.preview.path != it.path, .None => false }
+    let loading = match b.focused_item() { .Some(it) => tab.preview.path != it.path, .None => false }
     let preview_kind = if loading { PreviewKind.Empty } else { tab.preview.kind }
 
     // Top bar: brand mark, breadcrumb path, git pill, tabs, badges.
@@ -638,6 +720,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
             let ptitle = match preview_kind {
                 PreviewKind.Markdown => "markdown",
                 PreviewKind.Dir => "contents",
+                PreviewKind.Image => "image",
                 PreviewKind.Binary => "binary",
                 _ => "preview",
             }
@@ -719,6 +802,10 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
             PreviewKind.Markdown => {
                 draw_markdown_preview(mut u.grid, c, rx, lay.list_y, rw_in, lay.list_h, tab.preview, tab.preview_scroll)
             },
+            PreviewKind.Image => {
+                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, tab.preview.summary, terminal.style_fg(c.teal))
+                draw_picture(mut u.grid, rx, lay.list_y + 1, rw_in, sat_sub(lay.list_h, 1), tab.preview.picture, b.ground)
+            },
             PreviewKind.Text => {
                 draw_syntax_preview(mut u.grid, c, rx, lay.list_y, rw_in, lay.list_h, tab.preview, tab.preview_scroll)
             },
@@ -754,12 +841,15 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         InputMode.ConfirmPaste => {
             terminal.hide_cursor(mut u.grid)
             let verb = if b.reg_cut { "Move" } else { "Copy" }
-            let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "$verb ${b.reg_paths.len()} item(s) here? [y/N]", bar_vermilion)
+            let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "$verb ${count_items(b.reg_paths.len())} here? [y/N]", bar_vermilion)
         },
         InputMode.ConfirmQuit => {
             terminal.hide_cursor(mut u.grid)
             let doing = match b.running { .Some(run) => run.label(), .None => "" }
             let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "$doing, then quit  y:stop and quit now  n:stay", bar_vermilion)
+        },
+        InputMode.FuzzyJump => {
+            let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "Up/Down:choose  Enter:go there  Esc:close", bar_dim)
         },
         InputMode.MarkSet => {
             terminal.hide_cursor(mut u.grid)
@@ -806,7 +896,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     }
 
     match b.mode {
-        InputMode.FuzzyJump => draw_fuzzy_overlay(mut u.grid, c, b, cols, rows),
+        InputMode.FuzzyJump => draw_fuzzy_overlay(mut u.grid, c, mut b, lay, cols, rows),
         InputMode.GotoChord => draw_goto_popup(mut u.grid, c, cols, rows),
         InputMode.Help => draw_help_overlay(mut u.grid, c, cols, rows),
         _ => (),

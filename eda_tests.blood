@@ -88,7 +88,7 @@ test "large file preview reads prefix cleanly without failing" {
         std.sys.Fs.write_atomic(big_path, std.bytes.of_str(text).view_of())?
         let (items, _) = list_directory(tmp.path(), false, SortMode.Name)
         assert items.len() == 1
-        let p = load_preview(items.item(0), false, SortMode.Name, 50)
+        let p = load_preview(PreviewJob { stamp: 0, item: items.item(0), show_hidden: false, sort: SortMode.Name, width: 50, rows: 20 })
         assert p.kind is PreviewKind.Text
         assert p.summary.contains("first 48K")
         assert p.lines.len() > 100
@@ -318,13 +318,13 @@ test "previews that arrive after the cursor moved or the folder was reloaded are
         assert b.next_preview() is .None // already on its way
         b.move_by(1, 16)
         let .Some(second) = b.next_preview() else { assert false; return }
-        b.show_preview(first.stamp, load_preview(first.item, false, SortMode.Name, 50))
+        b.show_preview(first.stamp, load_preview(first))
         assert b.tabs[0].preview.path.is_empty()
-        b.show_preview(second.stamp, load_preview(second.item, false, SortMode.Name, 50))
+        b.show_preview(second.stamp, load_preview(second))
         assert b.tabs[0].preview.lines[0] == "second"
 
         assert b.reload("b.txt")
-        b.show_preview(second.stamp, load_preview(second.item, false, SortMode.Name, 50))
+        b.show_preview(second.stamp, load_preview(second))
         assert b.tabs[0].preview.path.is_empty()
     }
 }
@@ -445,12 +445,13 @@ test "a copy runs outside the browser, holds up quitting, and settles once no pr
 
         // The result waits while a prompt is about the selected item.
         let _ = b.handle_event(press('R'), "", 16, 15, 20, 38, 2, 16)
-        b.job_result = .Some(job.run(CopyProgress.new()))
+        let done = job.run(CopyProgress.new())
+        b.job_result = .Some((job.clone(), done))
         b.settle_job()
         assert b.running is .Some(_)
         let _ = b.handle_event(press(terminal.KEY_ESCAPE), "", 16, 15, 20, 38, 2, 16)
         b.settle_job()
-        assert b.running is .None && b.status_msg == "copied 1 item(s)"
+        assert b.running is .None && b.status_msg == "copied 1 item"
         assert b.visible_len() == 3 && selected_name(b) == "b.txt"
 
         // A job told to stop copies nothing more and leaves nothing behind.
@@ -474,5 +475,163 @@ test "the wheel scrolls the pane under the pointer" {
         assert b.tabs[0].preview_scroll == 3 && b.tabs[0].selected == 0
         let _ = b.handle_event(wheel_down(30), "", 16, 15, 20, 38, 2, 16)
         assert b.tabs[0].selected == 3
+    }
+}
+
+priv fn type_keys(mut b: Browser, keys: str) needs { std.sys.Fs, RawFs } {
+    for k in keys.chars() { let _ = b.handle_event(press(k), "", 16, 15, 20, 38, 2, 16) }
+}
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs, RawFs } {
+    let (l, _) = list_directory(dir, false, SortMode.Name)
+    let out: Vec<str> = []
+    for r in l.rows { out.push(r.name.clone()) }
+    std.text.join(out, " ")
+}
+
+test "u puts back trash, moves and renames in order, and never overwrites" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-undo")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = std.sys.Fs.resolve(tmp.path())?
+        let dir = join_path(top, "work")
+        assert create_entry(top, "work/") is .Ok(_)
+        for n in ["sub/", "a", "b"] { assert create_entry(dir, n) is .Ok(_) }
+        std.sys.Fs.write_atomic(join_path(dir, "a"), std.bytes.of_str("first").view_of())?
+        let b = open_at(dir)?
+        b.trash_root = join_path(top, "_trash")
+
+        b.move_by(1, 16)
+        type_keys(mut b, "Dy")
+        assert names_in(dir) == "sub b" && names_in(join_path(b.trash_root, "info")) == "a.trashinfo"
+
+        // Something else took the name: the trashed item stays put and can be tried again.
+        assert create_entry(dir, "a") is .Ok(_)
+        type_keys(mut b, "u")
+        assert std.sys.Fs.read_text(join_path(dir, "a"))? == "" && names_in(join_path(b.trash_root, "files")) == "a"
+        std.sys.Fs.remove(join_path(dir, "a"))?
+        type_keys(mut b, "u")
+        assert std.sys.Fs.read_text(join_path(dir, "a"))? == "first" && selected_name(b) == "a"
+        assert names_in(join_path(b.trash_root, "info")) == ""
+
+        // A move, then trashing the folder it went to: two undos, newest first.
+        type_keys(mut b, "ddggl")
+        type_keys(mut b, "pyh")
+        assert names_in(dir) == "sub b" && names_in(join_path(dir, "sub")) == "a"
+        type_keys(mut b, "Dy")
+        assert names_in(dir) == "b"
+        type_keys(mut b, "uu")
+        assert names_in(dir) == "sub a b" && names_in(join_path(dir, "sub")) == ""
+        type_keys(mut b, "u")
+        assert b.status_msg == "nothing to undo"
+    }
+}
+
+test "renaming many items can trade names, and changes nothing when one name would not work" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-many")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for n in ["a", "b", "c", "taken"] {
+            assert create_entry(dir, n) is .Ok(_)
+            std.sys.Fs.write_atomic(join_path(dir, n), std.bytes.of_str("was $n").view_of())?
+        }
+        let b = open_at(dir)?
+        type_keys(mut b, "   R")
+        let ExternalAction.Rename { paths } = b.external.clone() else { assert false; return }
+        assert paths.len() == 3
+
+        let .Ok(list) = write_name_list(paths, dir) else { assert false; return }
+        assert take_name_list(list) == ["a", "b", "c"] && !std.sys.Fs.exists(list)?
+
+        for bad in ["b a", "b b c", "b taken c", "b x/y c"] {
+            b.rename_marked(paths, bad.split(" "))
+            assert b.status_msg.starts_with("nothing renamed") && names_in(dir) == "a b c taken"
+        }
+        b.rename_marked(paths, ["b", "a", "d"])
+        assert std.sys.Fs.read_text(join_path(dir, "b"))? == "was a" && std.sys.Fs.read_text(join_path(dir, "a"))? == "was b"
+        assert names_in(dir) == "a b d taken" && b.is_marked(join_path(dir, "d"))
+        type_keys(mut b, "u")
+        assert std.sys.Fs.read_text(join_path(dir, "a"))? == "was a" && names_in(dir) == "a b c taken"
+    }
+}
+
+test "the jump panel previews its match and marks the letters that matched" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-jump")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for n in ["one/", "two/"] { assert create_entry(dir, n) is .Ok(_) }
+        std.sys.Fs.write_atomic(join_path(dir, "two/note.txt"), std.bytes.of_str("found me\n").view_of())?
+        std.sys.Fs.write_atomic(join_path(dir, "one/else.txt"), std.bytes.of_str("other\n").view_of())?
+        let b = open_at(dir)?
+        type_keys(mut b, "fnote")
+        b.refresh_preview()
+        assert b.tabs[0].preview.lines[0] == "found me"
+        let marked = ""
+        for h in b.jump_hits("two/note.txt") { marked.push(if h { "x" } else { "." }) }
+        assert marked == "....xxxx...."
+        let _ = b.handle_event(press(terminal.KEY_ESCAPE), "", 16, 15, 20, 38, 2, 16)
+        b.refresh_preview()
+        assert b.tabs[0].preview.path == join_path(dir, "one")
+
+        // `z`: folders rank by stays, only long ones count, and typing keeps that order.
+        b.bookmarks_file = join_path(dir, "state/bookmarks")
+        for (name, stays) in [("one", 1u64), ("two", 3u64)] {
+            for _ in 0..stays {
+                b.enter_dir(join_path(dir, name), "")
+                b.now_ns += 3_000_000_000
+                b.enter_dir(dir, "")
+            }
+        }
+        type_keys(mut b, "z")
+        assert b.jump_all == [join_path(dir, "two"), join_path(dir, "one")]
+        type_keys(mut b, "o")
+        assert b.jump_matches.len() == 2 && b.jump_matches[0].index == 0
+        let _ = b.handle_event(press(terminal.KEY_ENTER), "", 16, 15, 20, 38, 2, 16)
+        assert b.cwd() == join_path(dir, "two")
+
+        // The ranking survives a restart, and new stays add to it.
+        let file = b.visits_file()
+        let all = load_visits(file)
+        add_visits(mut all, b.visits, b.now_ns)
+        assert save_visits(file, all, b.now_ns)
+        assert rank_visits(load_visits(file), b.now_ns)[0] == join_path(dir, "two")
+    }
+}
+
+test "pictures fit the pane, turn upright, and fall back when they are broken" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-pic")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        // Left half red, right half blue, 400 x 200.
+        let pixels: Vec<u8> = []
+        for i in 0..80_000u64 { pixels.push_bytes(if i % 400 < 200 { b"\xFF\x00\x00\xFF" } else { b"\x00\x00\xFF\xFF" }) }
+        let source = image.Image { w: 400, h: 200, pixels }
+        let png = image.png_encode(source)?
+        let jpeg = image.jpeg_encode(source, 90)?
+        // Says the camera was held so that the picture needs a quarter turn clockwise.
+        let exif: Vec<u8> = []
+        exif.push_bytes(jpeg[0..2])
+        exif.push_bytes(b"\xFF\xE1\x00\x22Exif\x00\x00MM\x00\x2A\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")
+        exif.push_bytes(jpeg[2..jpeg.len()])
+        std.sys.Fs.write_atomic(join_path(dir, "a.png"), png.view_of())?
+        std.sys.Fs.write_atomic(join_path(dir, "b.jpg"), exif.view_of())?
+        std.sys.Fs.write_atomic(join_path(dir, "c.png"), png[0..60])?
+        std.sys.Fs.write_atomic(join_path(dir, "d.txt"), std.bytes.of_str("BM starts bitmaps, and this\n").view_of())?
+        let (l, _) = list_directory(dir, false, SortMode.Name)
+        let shots: Vec<Preview> = []
+        for i in 0..4u64 {
+            shots.push(load_preview(PreviewJob { stamp: 0, item: l.item(i), show_hidden: false, sort: SortMode.Name, width: 40, rows: 30 }))
+        }
+        assert shots[0].kind is PreviewKind.Image && shots[0].picture.w == 80 && shots[0].picture.h == 40
+        assert shots[0].picture.pixels[0] == 255 && shots[0].picture.pixels[79 * 4] == 0
+        assert shots[0].summary.starts_with("png · 400×200")
+        // Upright it is 200 x 400, red above blue.
+        assert shots[1].kind is PreviewKind.Image && shots[1].picture.w == 60 && shots[1].picture.h == 120
+        assert shots[1].picture.pixels[0] > 200 && shots[1].picture.pixels[119 * 60 * 4] < 60
+        assert shots[2].kind is PreviewKind.Binary
+        assert shots[3].kind is PreviewKind.Text
     }
 }
