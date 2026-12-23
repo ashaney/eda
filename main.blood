@@ -1,0 +1,435 @@
+namespace eda
+
+priv const HELP: str = """
+eda (枝): Miller-columns terminal file manager written in Blood.
+
+  eda [DIR] [OPTIONS]
+
+Options:
+  -a, --hidden           start with dotfiles visible (toggle live with '.')
+  --read-only            disable create, rename, move, copy, trash, bookmarks, editor, and shell
+  -p, --pick             print selected file(s) to stdout on Enter and exit
+  --print0               delimit --pick / --choose-file output with NUL bytes instead of newlines
+  --choose-file PATH     write selected file(s) to PATH on Enter and exit
+  --cwd-file PATH        write the final directory (raw bytes, no trailing newline) to PATH on quit
+  --init SHELL           print a shell cd-on-quit wrapper (bash, zsh, or fish)
+  -h, --help             show this help
+
+Keys (press ? inside eda for the full sheet):
+  j/k h/l   navigate    f / Ctrl-p  recursive fuzzy jump    /  filter dir
+  g <key>   quick jump  m<k> / '<k> persistent bookmarks    t  tabs (1-9, x)
+  e / S     $$EDITOR/$$SHELL  yy/dd/p copy/move  a/R/D create/rename/trash
+"""
+
+priv const INIT_BASH: str = """
+# Add to ~/.bashrc: eval "$$(eda --init bash)"
+e() {
+  local tmp dir rc
+  tmp="$$(mktemp -t eda-cwd.XXXXXX)" || return 1
+  command eda --cwd-file "$$tmp" "$$@"
+  rc=$$?
+  dir=""
+  if [ -r "$$tmp" ]; then
+    IFS= read -r -d '' dir < "$$tmp" || true
+  fi
+  rm -f -- "$$tmp"
+  if [ "$$rc" -eq 0 ] && [ -n "$$dir" ] && [ -d "$$dir" ] && [ "$$dir" != "$$PWD" ]; then
+    builtin cd -- "$$dir" || return $$?
+  fi
+  return "$$rc"
+}
+"""
+
+priv const INIT_ZSH: str = """
+# Add to ~/.zshrc: eval "$$(eda --init zsh)"
+e() {
+  local tmp dir rc
+  tmp="$$(mktemp -t eda-cwd.XXXXXX)" || return 1
+  trap 'rm -f -- "$$tmp"' EXIT INT TERM
+  command eda --cwd-file "$$tmp" "$$@"
+  rc=$$?
+  dir=""
+  if [[ -r "$$tmp" ]]; then
+    IFS= read -r -d '' dir < "$$tmp" || true
+  fi
+  rm -f -- "$$tmp"
+  trap - EXIT INT TERM
+  if (( rc == 0 )) && [[ -n "$$dir" && -d "$$dir" && "$$dir" != "$$PWD" ]]; then
+    builtin cd -- "$$dir" || return $$?
+  fi
+  return $$rc
+}
+"""
+
+priv const INIT_FISH: str = """
+# Add to ~/.config/fish/config.fish: eda --init fish | source
+function e
+  set -l tmp (mktemp -t eda-cwd.XXXXXX); or return 1
+  command eda --cwd-file "$$tmp" $$argv
+  set -l rc $$status
+  set -l dir ""
+  if test -r "$$tmp"
+    set dir (string collect -N < "$$tmp")
+  end
+  rm -f -- "$$tmp"
+  if test $$rc -eq 0; and test -n "$$dir"; and test -d "$$dir"; and test "$$dir" != "$$PWD"
+    cd -- "$$dir"; or return $$status
+  end
+  return $$rc
+end
+"""
+
+pub struct Usage { pub why: str }
+
+priv fn need_val(flag: str, v: Option<str>) -> str fails { Usage } {
+    let .Some(s) = v else { fail Usage { why: "$flag requires a value" } }
+    s.clone()
+}
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Usage } {
+    let o = default_options()
+    let dir_set = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { o.help = true }
+        else if a == "--hidden" || a == "-a" { o.show_hidden = true }
+        else if a == "--read-only" { o.read_only = true }
+        else if a == "--pick" || a == "-p" { o.pick = true }
+        else if a == "--print0" { o.print0 = true }
+        else if a == "--choose-file" {
+            i += 1
+            o.choose_file = need_val(a, args.get_cloned(i))?
+            o.pick = true
+        } else if a == "--cwd-file" {
+            i += 1
+            o.cwd_file = need_val(a, args.get_cloned(i))?
+        } else if a == "--init" {
+            i += 1
+            o.init_shell = need_val(a, args.get_cloned(i))?
+        } else if a.starts_with("-") {
+            fail Usage { why: "unknown option '$a'" }
+        } else if !dir_set {
+            o.start_dir = a.clone()
+            dir_set = true
+        } else {
+            fail Usage { why: "unexpected argument '$a'" }
+        }
+        i += 1
+    }
+    o
+}
+
+/// Splits an `$EDITOR` command string honoring single quotes, double quotes, and backslash escapes,
+/// without invoking a shell.
+pub fn parse_editor_argv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let has_tok = false
+    let in_sq = false
+    let in_dq = false
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if in_sq {
+            if b == '\'' { in_sq = false }
+            else {
+                let d = std.text.decode_char(raw, i)
+                cur.push_char(d.c)
+                i += if d.len > 0 { d.len } else { 1 }
+                continue
+            }
+            i += 1
+        } else if in_dq {
+            if b == '"' { in_dq = false; i += 1 }
+            else if b == '\\' && i + 1 < n {
+                let nxt = raw.byte(i + 1)
+                if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+                    let d = std.text.decode_char(raw, i + 1)
+                    cur.push_char(d.c)
+                    i += 1 + (if d.len > 0 { d.len } else { 1 })
+                } else {
+                    cur.push("\\")
+                    i += 1
+                }
+            } else {
+                let d = std.text.decode_char(raw, i)
+                cur.push_char(d.c)
+                i += if d.len > 0 { d.len } else { 1 }
+            }
+        } else {
+            if b == '\'' { in_sq = true; has_tok = true; i += 1 }
+            else if b == '"' { in_dq = true; has_tok = true; i += 1 }
+            else if b == '\\' && i + 1 < n {
+                has_tok = true
+                let d = std.text.decode_char(raw, i + 1)
+                cur.push_char(d.c)
+                i += 1 + (if d.len > 0 { d.len } else { 1 })
+            } else if std.text.is_ascii_space(b) {
+                if has_tok {
+                    out.push(cur.clone())
+                    cur = ""
+                    has_tok = false
+                }
+                i += 1
+            } else {
+                has_tok = true
+                let d = std.text.decode_char(raw, i)
+                cur.push_char(d.c)
+                i += if d.len > 0 { d.len } else { 1 }
+            }
+        }
+    }
+    if has_tok { out.push(cur) }
+    out
+}
+
+priv fn format_child_exit(label: str, exit: std.sys.Exit) -> str {
+    match exit {
+        std.sys.Exit.Code { code } => if code == 0 { "" } else { "$label exited with status $code" },
+        std.sys.Exit.Signal { number } => "$label killed by signal $number",
+        std.sys.Exit.Unknown => "",
+    }
+}
+
+priv fn run_external(action: ExternalAction) -> str needs { std.sys.Env, std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    match action {
+        ExternalAction.None => "",
+        ExternalAction.Suspend => {
+            let pid = std.sys.Process.pid().to_u64()
+            match (try std.sys.Process.kill(pid, std.os.SIGTSTP)) {
+                .Ok(_) => "",
+                .Err(_) => "suspend failed",
+            }
+        },
+        ExternalAction.Edit { path } => {
+            let editor = std.sys.Env.var("EDITOR") ?? (std.sys.Env.var("VISUAL") ?? "vi")
+            let words = parse_editor_argv(editor)
+            let argv: Vec<std.bytes.Bytes> = []
+            for w in words {
+                let b = std.bytes.Bytes.new()
+                b.push_str(w)
+                argv.push(move b)
+            }
+            if argv.is_empty() {
+                let b = std.bytes.Bytes.new()
+                b.push_str("vi")
+                argv.push(move b)
+            }
+            let pb = std.bytes.Bytes.new()
+            pb.push_str(path)
+            argv.push(move pb)
+            let cmd = std.sys.RawCommand { argv, cwd: parent_of(path) }
+            match (try std.sys.run_raw_inherit(cmd, opts)) {
+                .Ok(ex) => format_child_exit("editor", ex),
+                .Err(_) => "failed to launch $editor",
+            }
+        },
+        ExternalAction.Shell { cwd } => {
+            let sh = std.sys.Env.var("SHELL") ?? "/bin/bash"
+            let sb = std.bytes.Bytes.new()
+            sb.push_str(sh)
+            let cmd = std.sys.RawCommand { argv: [move sb], cwd: cwd.clone() }
+            match (try std.sys.run_raw_inherit(cmd, opts)) {
+                .Ok(ex) => format_child_exit("shell", ex),
+                .Err(_) => "failed to launch $sh",
+            }
+        },
+    }
+}
+
+priv fn paste_from_rx(u: terminal.Screen, span: std.bytes.Span) -> str {
+    let raw = u.rx.view_of()
+    let lo = span.off.to_u64()
+    let hi = std.num.min(lo + span.len.to_u64(), raw.len())
+    if lo >= hi { return "" }
+    match (try std.text.from_utf8_slice(raw[lo..hi])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn run_session_once(mut b: Browser, tty_fd: i32) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let hopts = terminal.HostOptions { mouse: true, kitty: true, probes: true, inline: 0 }
+    let h = terminal.host_open_fds(tty_fd, tty_fd, hopts)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        std.sys.Stdio.eprintln("eda: /dev/tty is not a terminal")
+        return 2
+    }
+    defer { let _ = terminal.Host.close(move h) }
+
+    let ws = h.size()
+    let init_cols = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+    let init_rows = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+    let caps = terminal.caps_from_env()
+    let u = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, init_cols, init_rows)
+
+    let rbuf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    while !b.done && (b.external is ExternalAction.None) {
+        b.now_ns = std.sys.Clock.wall().ns
+        // Compute layout and refresh width-dependent previews BEFORE drawing.
+        let pre_lay = compute_layout(u.cols.to_u64(), u.rows.to_u64())
+        if pre_lay.preview_w > 0 && b.preview_width != pre_lay.preview_w {
+            b.preview_width = pre_lay.preview_w
+        }
+        b.refresh_preview()
+
+        let lay = draw_browser(mut u, mut b)
+        let bytes = u.present(b.rev)
+        if !h.show(mut u, bytes) {
+            b.cancelled = true
+            break
+        }
+
+        if b.pending_yank is .Some(text) {
+            let seq = terminal.clip_seq_for(text, u.caps.mux)
+            b.pending_yank = .None
+            if seq.is_empty() {
+                b.status_msg = "clipboard payload too large for OSC 52"
+            } else {
+                let seq_bytes = std.bytes.of_str(seq)
+                if h.write(seq_bytes.view_of()) {
+                    b.status_msg = "sent to clipboard (OSC 52)"
+                } else {
+                    b.status_msg = "clipboard write failed"
+                }
+            }
+            b.rev += 1
+            continue
+        }
+
+        let deadline = u.wait_deadline(0)
+        let n = h.read(deadline, mut rbuf.slice_mut(0, 4096))
+        if n < 0 || (n == 0 && deadline == 0) {
+            b.cancelled = true
+            break
+        }
+        u.keys_from_host(h)
+        let chunk_len = n.to_u64()
+        let first = true
+        while true {
+            let slice = if first { rbuf.view_of()[0..chunk_len] } else { rbuf.view_of()[0..0] }
+            first = false
+            let ev = u.read_event(slice)
+            if ev is terminal.Event.None { break }
+            let paste_txt = match ev {
+                terminal.Event.Paste { span } => paste_from_rx(u, span),
+                _ => "",
+            }
+            let _ = b.handle_event(ev, paste_txt, lay.list_h, lay.preview_h, lay.mid_x, lay.mid_w, lay.list_y, lay.list_h)
+            if b.done || !(b.external is ExternalAction.None) { break }
+        }
+    }
+
+    if b.cancelled { 130 } else { 0 }
+}
+
+priv fn run_tui(mut b: Browser) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let tty = try { std.sys.Fs.open_os(std.path.OsPath.from_str("/dev/tty"), std.sys.OpenHow.ReadWrite)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("eda: failed to open /dev/tty")
+            return 2
+        },
+    }
+    let tty_fd = std.os.into_raw(move tty)
+    defer std.os.close_quiet(std.os.from_raw(tty_fd))
+
+    let code: u8 = 0
+    while !b.done {
+        code = run_session_once(mut b, tty_fd)
+        if code != 0 { break }
+        if !(b.external is ExternalAction.None) {
+            let act = std.mem.replace(mut b.external, ExternalAction.None)
+            let err = run_external(act)
+            let cur = match b.current_item() { .Some(it) => it.name, .None => "" }
+            let _ = b.reload(cur)
+            if !err.is_empty() { b.status_msg = err }
+        } else {
+            break
+        }
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let opts = try { parse_args(std.os.args())? } catch {
+            Usage { why } => {
+                std.sys.Stdio.eprintln("eda: $why (--help lists options)")
+                return 2
+            },
+        }
+        if opts.help {
+            let _ = try { std.sys.Stdio.write_out(HELP)? } catch {
+                std.sys.IoError { .. } => return 2,
+            }
+            return 0
+        }
+        if !opts.init_shell.is_empty() {
+            let snippet = if opts.init_shell == "bash" {
+                INIT_BASH
+            } else if opts.init_shell == "zsh" {
+                INIT_ZSH
+            } else if opts.init_shell == "fish" {
+                INIT_FISH
+            } else {
+                std.sys.Stdio.eprintln("eda: --init supports bash, zsh, or fish")
+                return 2
+            }
+            let _ = try { std.sys.Stdio.write_out(snippet)? } catch {
+                std.sys.IoError { .. } => return 2,
+            }
+            return 0
+        }
+
+        let env = HostEnv {
+            home: std.sys.Env.var("HOME") ?? "",
+            xdg_config: std.sys.Env.var("XDG_CONFIG_HOME") ?? "",
+            xdg_data: std.sys.Env.var("XDG_DATA_HOME") ?? "",
+            xdg_state: std.sys.Env.var("XDG_STATE_HOME") ?? "",
+        }
+        let b = match Browser.open(opts, env, std.sys.Clock.wall().ns) {
+            .Ok(br) => br,
+            .Err(why) => {
+                std.sys.Stdio.eprintln("eda: $why")
+                return 2
+            },
+        }
+        let code = run_tui(mut b)
+
+        if code == 0 && !b.cancelled && !opts.cwd_file.is_empty() {
+            let payload = std.bytes.of_str(b.cwd())
+            if (try std.sys.Fs.write_atomic(opts.cwd_file, payload.view_of())) is .Err(_) {
+                std.sys.Stdio.eprintln("eda: failed to write --cwd-file '${opts.cwd_file}'")
+                return 2
+            }
+        }
+        if code == 0 && !b.cancelled && !b.picked.is_empty() {
+            let sep = if opts.print0 { "\0" } else { "\n" }
+            let out = "${std.text.join(b.picked, sep)}$sep"
+            if !opts.choose_file.is_empty() {
+                let payload = std.bytes.of_str(out)
+                if (try std.sys.Fs.write_atomic(opts.choose_file, payload.view_of())) is .Err(_) {
+                    std.sys.Stdio.eprintln("eda: failed to write --choose-file '${opts.choose_file}'")
+                    return 2
+                }
+            } else {
+                if (try std.sys.Stdio.write_out(out)) is .Err(_) { return 2 }
+            }
+        }
+        code
+    }
+}

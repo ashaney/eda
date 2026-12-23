@@ -1,0 +1,104 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="eda (枝) — Miller-columns terminal file manager written in Blood" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/icon.jpg" alt="eda icon" width="56" valign="middle">&nbsp;&nbsp;
+  <strong>eda (枝)</strong> — A fast Miller-columns terminal file manager written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
+
+---
+
+`eda` (Japanese *branch*) is a 3-pane terminal file manager inspired by `ranger`, `yazi`, and `nnn`, built on Blood's first-party `terminal`, `git`, `md`, `syntax`, `fuzzy`, and `walk` packages with zero external C libraries.
+
+> **Pre-alpha note:** Tested on **Blood 0.0.19** (Linux x86-64). Blood is early pre-alpha and changes quickly before 1.0.
+
+## Features
+
+- **Framed 3-pane Miller layout** in a sumi-ink and vermilion palette (24-bit truecolor with automatic 256-color fallback), breadcrumb header, relative mtimes, and human-readable sizes.
+- **Git awareness (`pkg/git`):** displays the active branch and dirty count in the top bar, `M`/`A`/`?`/`D`/`!` badges next to changed files, and `·` on dirty folders.
+- **Rich previews:**
+  - Rendered GFM Markdown (`pkg/md`) with styled headings, lists, and emphasis.
+  - Stateful syntax highlighting with line numbers (`pkg/syntax`) for `.blood`, `.rs`, `.py`, `.sh`, `.json`, `.js`/`.ts`, `.c`/`.h`, `.sql`, and `.diff`.
+  - Bounded prefix reads (first 48 KiB / 260 lines) so large files and binaries preview cleanly without exhausting RAM or blocking on special files.
+  - Child directory listings when a folder is selected.
+- **Subtree fuzzy jump (`f` or `Ctrl-p`):** walks the subtree respecting `.gitignore` (`pkg/walk` + `pkg/fuzzy`) and jumps directly to the chosen file's directory with it selected.
+- **Tabs, filters, bookmarks, and quick jumps:** up to 9 tabs (`t`, `x`, `[`/`]`, `1`–`9`), live directory fuzzy filter (`/`), quick-jump chord menu (`g`), and persistent single-key bookmarks (`m<a-z>` / `'<a-z>`).
+- **Clean shell and editor integration:** suspends the TUI for `$EDITOR` (`e`/`Enter`), `$SHELL` (`S`), and `Ctrl-z`; writes raw directory bytes to `--cwd-file`; supports `--pick`, `--choose-file`, and `--print0`.
+- **Safe file mutations (all confirmed):**
+  - Atomic exclusive create (`a`, end with `/` for directories, traversal rejected).
+  - Non-overwriting rename (`R`), streaming permission-preserving copy (`yy` + `p`), and move (`dd` + `p`) with self/descendant, symlink-alias, non-UTF-8, and mount-boundary guards.
+  - FreeDesktop Trash (`D`) writing both `Trash/files/<name>` and `Trash/info/<name>.trashinfo` under `$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`.
+  - `--read-only` disables all file mutations, bookmark writes, `$EDITOR`, and `$SHELL` (while leaving navigation and OSC 52 clipboard yank available).
+
+## Build and install
+
+Requires [Blood 0.0.19](https://github.com/anomalyco/blood) and Clang 16+ on Linux or macOS.
+
+```sh
+git clone https://github.com/ashaney/eda.git
+cd eda
+blood test && blood check
+blood build eda.main -o eda
+install -m 755 eda ~/.local/bin/eda
+```
+
+## Usage
+
+```sh
+eda                                # browse the current directory
+eda /path/to/dir                   # start in a specific directory
+eda --hidden                       # show dotfiles on startup
+eda --read-only                    # disable all write actions, editor, and shell
+eda --pick                         # print chosen file(s) to stdout on Enter
+eda --pick --print0                # NUL-delimited picker output
+eda --choose-file /tmp/picked      # write chosen file(s) to a file
+eda --cwd-file /tmp/eda.cwd        # write final directory on clean quit
+```
+
+### Shell `cd`-on-quit wrapper
+
+Generate a shell function `e` that changes your shell's working directory to wherever you quit `eda`:
+
+**Bash** (`~/.bashrc`):
+```sh
+eval "$(eda --init bash)"
+```
+
+**Zsh** (`~/.zshrc`):
+```zsh
+eval "$(eda --init zsh)"
+```
+
+**Fish** (`~/.config/fish/config.fish`):
+```fish
+eda --init fish | source
+```
+
+## Keybindings
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `Down` / `Up` | Move selection |
+| `h` / `l`, `Left` / `Right` | Parent directory / enter directory |
+| `Enter` | Enter directory, pick file (`--pick`), or open file in `$EDITOR` |
+| `G`, `Home` / `End`, `Ctrl-d` / `Ctrl-u` | Jump to bottom/top, half-page down/up |
+| `J` / `K` | Scroll preview pane (clamped to viewport) |
+| `f` / `Ctrl-p` | Recursive fuzzy jump across subtree |
+| `/` | Live fuzzy filter in current directory (`Enter` keep, `Esc` clear) |
+| `g` | Quick-jump menu (`g` top, `h` `~`, `c` config, `d` `~/Downloads`, `t` `/tmp`, `/` root) |
+| `m<a-z>` / `'<a-z>` | Save / jump to persistent bookmark |
+| `t` / `x` / `[` `]` / `1`–`9` | New / close / switch tabs |
+| `.` / `s` / `r` | Toggle dotfiles / cycle sort (`name`, `size`, `mtime`) / reload |
+| `Space` / `v` | Toggle mark / clear marks |
+| `e` / `S` / `Ctrl-z` | Open in `$EDITOR` / drop to `$SHELL` / suspend |
+| `yy` / `dd` / `p` | Yank for copy / cut for move / confirm paste |
+| `yp` / `yn` | Copy path / filename to clipboard (OSC 52 with mux passthrough) |
+| `a` / `R` / `D` | Create (`dir/` for folder) / rename / confirm FreeDesktop Trash |
+| `~` / `-` | Jump to home / previous directory |
+| `?` | Toggle in-app keybinding help |
+| `q` / `Esc` | Clear active filter or quit |
+
+## License
+
+[MIT](LICENSE)

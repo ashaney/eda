@@ -1,0 +1,1020 @@
+namespace eda
+
+@derive(Copy, Eq, Show)
+pub enum SortMode { Name, Size, Mtime }
+
+pub fn SortMode.label(m: SortMode) -> str {
+    match m {
+        SortMode.Name => "name",
+        SortMode.Size => "size",
+        SortMode.Mtime => "mtime",
+    }
+}
+
+pub fn SortMode.next(m: SortMode) -> SortMode {
+    match m {
+        SortMode.Name => SortMode.Size,
+        SortMode.Size => SortMode.Mtime,
+        SortMode.Mtime => SortMode.Name,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub name: str
+    pub sort_key: str
+    pub path: str
+    pub is_dir: bool
+    pub is_symlink: bool
+    pub is_exec: bool
+    pub size: u64
+    pub mtime_ns: i64
+    pub mode: u16
+    pub link_target: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewKind { Empty, Dir, Text, Markdown, Binary, Error }
+
+pub struct Preview {
+    pub path: str
+    pub kind: PreviewKind
+    pub lang: str
+    pub summary: str
+    pub lines: Vec<str>
+    pub dir_items: Vec<Item>
+    pub render_width: u64
+}
+
+pub fn empty_preview() -> Preview {
+    Preview {
+        path: "",
+        kind: PreviewKind.Empty,
+        lang: "",
+        summary: "",
+        lines: [],
+        dir_items: [],
+        render_width: 0,
+    }
+}
+
+pub struct GitInfo {
+    pub in_repo: bool
+    pub status_ok: bool
+    pub branch: str
+    pub dirty_count: u64
+    pub file_badge: Map<str, str>
+    pub dir_dirty: Map<str, bool>
+}
+
+pub fn empty_git() -> GitInfo {
+    GitInfo {
+        in_repo: false,
+        status_ok: true,
+        branch: "",
+        dirty_count: 0,
+        file_badge: Map.new(),
+        dir_dirty: Map.new(),
+    }
+}
+
+pub struct BatchResult {
+    pub succeeded: Vec<str>
+    pub failed: Vec<str>
+    pub last_err: str
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir == "/" { "/$name" }
+    else if dir.ends_with("/") { "$dir$name" }
+    else { "$dir/$name" }
+}
+
+pub fn parent_of(path: str) -> str {
+    let norm = std.path.normalize(path)
+    if norm == "/" || norm.is_empty() { return "/" }
+    match std.path.parent_view_in(std.path.host_flavor(), norm) {
+        .Some(p) => if p.is_empty() { "/" } else { p.to_owned() },
+        .None => "/",
+    }
+}
+
+pub fn base_name_of(path: str) -> str {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        .Some(n) => n.to_owned(),
+        .None => path.clone(),
+    }
+}
+
+pub fn tail_owned(s: str, from: u64) -> str {
+    let out = ""
+    if from < s.len() { out.push(s[from..s.len()]) }
+    out
+}
+
+pub fn human_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let units: [str; 4] = ["K", "M", "G", "T"]
+    let whole = bytes
+    let frac: u64 = 0
+    let idx: u64 = 0
+    while whole >= 1024 && idx < 4 {
+        frac = ((whole % 1024) * 10) / 1024
+        whole = whole / 1024
+        idx += 1
+    }
+    let u = units[idx - 1]
+    if whole >= 100 { "$whole$u" } else { "$whole.$frac$u" }
+}
+
+pub fn relative_time(mtime_ns: i64, now_ns: i64) -> str {
+    if mtime_ns <= 0 { return "" }
+    let diff_s = (now_ns - mtime_ns) / 1_000_000_000
+    if diff_s < 0 { return "now" }
+    if diff_s < 60 { return "${diff_s}s" }
+    if diff_s < 3600 { return "${diff_s / 60}m" }
+    if diff_s < 86400 { return "${diff_s / 3600}h" }
+    if diff_s < 86400 * 30 { return "${diff_s / 86400}d" }
+    let days = mtime_ns / 1_000_000_000 / 86400
+    let iso = std.time.format_date(std.time.civil_from_days(days))
+    if iso.len() >= 10 {
+        let out = ""
+        out.push(iso[2..10])
+        return out
+    }
+    iso
+}
+
+pub fn format_mode(kind: std.sys.FileKind, mode: u16) -> str {
+    let out = match kind {
+        std.sys.FileKind.Symlink => "l",
+        std.sys.FileKind.Dir => "d",
+        _ => "-",
+    }
+    let bits: [u16; 9] = [256, 128, 64, 32, 16, 8, 4, 2, 1]
+    let chars: [str; 9] = ["r", "w", "x", "r", "w", "x", "r", "w", "x"]
+    for i in 0..9u64 {
+        if (mode & bits[i]) != 0 { out.push(chars[i]) } else { out.push("-") }
+    }
+    out
+}
+
+pub fn detect_lang(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".blood") { return "blood" }
+    if lower.ends_with(".rs") { return "rust" }
+    if lower.ends_with(".py") { return "python" }
+    if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".zsh") { return "sh" }
+    if lower.ends_with(".json") || lower.ends_with(".jsonl") { return "json" }
+    if lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".mjs") { return "ts" }
+    if lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cc") || lower.ends_with(".cpp") || lower.ends_with(".hpp") { return "c" }
+    if lower.ends_with(".sql") { return "sql" }
+    if lower.ends_with(".diff") || lower.ends_with(".patch") { return "diff" }
+    ""
+}
+
+pub fn is_markdown_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+priv fn sort_items(mut items: Vec<Item>, sort: SortMode) {
+    items.sort_by { a, b =>
+        if a.is_dir != b.is_dir {
+            return if a.is_dir { Ordering.Less } else { Ordering.Greater }
+        }
+        match sort {
+            SortMode.Name => a.sort_key.cmp(b.sort_key),
+            SortMode.Size => {
+                if a.size > b.size { Ordering.Less }
+                else if a.size < b.size { Ordering.Greater }
+                else { a.sort_key.cmp(b.sort_key) }
+            },
+            SortMode.Mtime => {
+                if a.mtime_ns > b.mtime_ns { Ordering.Less }
+                else if a.mtime_ns < b.mtime_ns { Ordering.Greater }
+                else { a.sort_key.cmp(b.sort_key) }
+            },
+        }
+    }
+}
+
+/// Validates that `dir` resolves to a readable directory.
+pub fn validate_directory(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let resolved = match (try std.sys.Fs.resolve(dir)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("not found: $dir"),
+    }
+    let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind, .. }) => match kind {
+            std.sys.IoKind.NotFound => return .Err("not found: $resolved"),
+            std.sys.IoKind.Denied => return .Err("permission denied: $resolved"),
+            _ => return .Err("cannot stat: $resolved"),
+        },
+    }
+    if !(st.kind is .Dir) {
+        return .Err("not a directory: $resolved")
+    }
+    match (try std.sys.Fs.list(resolved)) {
+        .Ok(_) => .Ok(resolved),
+        .Err(_) => .Err("cannot read directory: $resolved"),
+    }
+}
+
+pub fn list_directory(dir: str, show_hidden: bool, sort: SortMode) -> (Vec<Item>, str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return ([], "cannot read $dir"),
+    }
+    let out: Vec<Item> = Vec.with_capacity<Item>(entries.len())
+    for e in entries {
+        if !show_hidden && e.name.starts_with(".") { continue }
+        let full = join_path(dir, e.name)
+        let is_sym = e.kind is .Symlink
+        let is_dir = e.kind is .Dir
+        let size: u64 = 0
+        let mtime_ns: i64 = 0
+        let mode: u16 = 0
+        let link_target = ""
+
+        if (try std.sys.Fs.stat(full)) is .Ok(st) {
+            size = st.len
+            mtime_ns = st.modified.ns
+            mode = st.mode
+        }
+        if is_sym {
+            if (try std.sys.Fs.read_link(full)) is .Ok(t) { link_target = move t }
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(tst) {
+                is_dir = tst.kind is .Dir
+                if !is_dir { size = tst.len }
+            }
+        }
+        let is_exec = !is_dir && (mode & 73u16) != 0
+        out.push(Item {
+            name: e.name.clone(),
+            sort_key: std.text.ascii_lower_str(e.name),
+            path: full,
+            is_dir,
+            is_symlink: is_sym,
+            is_exec,
+            size,
+            mtime_ns,
+            mode,
+            link_target,
+        })
+    }
+    sort_items(mut out, sort)
+    (out, "")
+}
+
+/// Discovers a Git repo for `dir` via Blood's pure `pkg/git`, returning branch and status badges.
+pub fn load_git_info(dir: str) -> GitInfo needs { std.sys.Fs } {
+    let repo_opt: Option<git.Repo> = try git.discover(dir)
+    let .Some(repo) = repo_opt else { return empty_git() }
+    if repo.bare || repo.root.is_empty() { return empty_git() }
+    let branch_opt: Option<Option<str>> = try git.refs.head_branch(repo)
+    let branch = match branch_opt {
+        .Some(.Some(b)) => b,
+        _ => "HEAD",
+    }
+    let opts = git.status.Options {
+        include_untracked: true,
+        include_ignored: false,
+        respect_ignore: true,
+        recurse_untracked_dirs: false,
+    }
+    let entries_opt: Option<Vec<git.status.Entry>> = try git.status.status(repo, opts)
+    let .Some(entries) = entries_opt else {
+        return GitInfo {
+            in_repo: true,
+            status_ok: false,
+            branch,
+            dirty_count: 0,
+            file_badge: Map.new(),
+            dir_dirty: Map.new(),
+        }
+    }
+    let file_badge: Map<str, str> = Map.new()
+    let dir_dirty: Map<str, bool> = Map.new()
+    let dirty_count: u64 = entries.len()
+    let root_norm = std.path.normalize(repo.root)
+
+    for e in entries {
+        let xy = e.xy()
+        let badge = if xy == "??" { "?" }
+            else if xy.contains("U") || xy == "AA" || xy == "DD" { "!" }
+            else if xy.contains("M") { "M" }
+            else if xy.contains("A") { "A" }
+            else if xy.contains("D") { "D" }
+            else if xy.contains("R") { "R" }
+            else { "M" }
+        let rel = if e.path.ends_with("/") && e.path.len() > 1 {
+            let s = ""
+            s.push(e.path[0..(e.path.len() - 1)])
+            s
+        } else {
+            e.path.clone()
+        }
+        let abs = std.path.normalize(join_path(root_norm, rel))
+        file_badge.insert(abs.clone(), badge)
+
+        let cur = parent_of(abs)
+        let hops: u64 = 0
+        while hops < 32 && cur.len() >= root_norm.len() && cur.starts_with(root_norm) {
+            dir_dirty.insert(cur.clone(), true)
+            if cur == root_norm || cur == "/" { break }
+            cur = parent_of(cur)
+            hops += 1
+        }
+    }
+
+    GitInfo {
+        in_repo: true,
+        status_ok: true,
+        branch,
+        dirty_count,
+        file_badge,
+        dir_dirty,
+    }
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    let lim = std.num.min(bytes.len(), 4096)
+    for i in 0..lim {
+        if bytes[i] == 0 { return true }
+    }
+    false
+}
+
+/// Reads at most `cap` bytes from the beginning of a regular file without failing on large files
+/// and without blocking on FIFOs/devices.
+priv fn read_prefix_fd(move fd: std.os.Fd, cap: u64) -> Result<(std.bytes.Bytes, u64), str> needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("unreadable file"),
+    }
+    if !(st.kind is .File) {
+        return .Err("special file")
+    }
+    let buf = std.bytes.Bytes.new()
+    let to_read = std.num.min(st.len, cap)
+    let offset: u64 = 0
+    while offset < to_read {
+        let chunk = std.num.min(16384u64, to_read - offset)
+        let got = match (try std.sys.Fs.read_at(fd, offset, chunk, mut buf)) {
+            .Ok(n) => n,
+            .Err(_) => return .Err("read error"),
+        }
+        if got == 0 { break }
+        offset += got
+    }
+    .Ok((buf, st.len))
+}
+
+/// Decodes UTF-8 prefix bytes, trimming at most 3 trailing incomplete UTF-8 continuation bytes
+/// when the read stopped mid-scalar on a large file.
+priv fn decode_prefix_utf8(bytes: [u8], truncated: bool) -> Option<str> {
+    let n = bytes.len()
+    let trim_limit: u64 = if truncated { std.num.min(n, 3u64) } else { 0u64 }
+    let drop: u64 = 0
+    while drop <= trim_limit {
+        let slice = bytes[0..(n - drop)]
+        if (try std.text.from_utf8_slice(slice)) is .Ok(s) {
+            return .Some(s)
+        }
+        drop += 1
+    }
+    .None
+}
+
+priv fn split_preview_lines(s: str, max_lines: u64) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let more = for l in s.lines() {
+        if out.len() >= max_lines { break true }
+        out.push(l.clone())
+    } else {
+        false
+    }
+    (out, more)
+}
+
+pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u64) -> Preview needs { std.sys.Fs } {
+    if item.is_dir {
+        let (children, err) = list_directory(item.path, show_hidden, sort)
+        if !err.is_empty() {
+            return Preview { path: item.path.clone(), kind: PreviewKind.Error, lang: "", summary: err, lines: [], dir_items: [], render_width: preview_w }
+        }
+        let summary = "${children.len()} items"
+        return Preview { path: item.path.clone(), kind: PreviewKind.Dir, lang: "", summary, lines: [], dir_items: children, render_width: preview_w }
+    }
+
+    let fd = match (try std.sys.Fs.open_os(std.path.OsPath.from_str(item.path), std.sys.OpenHow.ReadNonBlock)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            return Preview {
+                path: item.path.clone(),
+                kind: PreviewKind.Error,
+                lang: "",
+                summary: "unreadable or special file (${human_size(item.size)})",
+                lines: [],
+                dir_items: [],
+                render_width: preview_w,
+            }
+        },
+    }
+    let cap: u64 = 49152
+    let (raw, real_len) = match read_prefix_fd(move fd, cap) {
+        .Ok(pair) => pair,
+        .Err(why) => {
+            return Preview {
+                path: item.path.clone(),
+                kind: PreviewKind.Error,
+                lang: "",
+                summary: "$why (${human_size(item.size)})",
+                lines: [],
+                dir_items: [],
+                render_width: preview_w,
+            }
+        },
+    }
+    if raw.is_empty() {
+        return Preview { path: item.path.clone(), kind: PreviewKind.Empty, lang: "", summary: "(empty file)", lines: [], dir_items: [], render_width: preview_w }
+    }
+    if has_nul(raw.view_of()) {
+        return Preview {
+            path: item.path.clone(),
+            kind: PreviewKind.Binary,
+            lang: "",
+            summary: "binary file · ${human_size(real_len)}",
+            lines: [],
+            dir_items: [],
+            render_width: preview_w,
+        }
+    }
+    let byte_trunc = real_len > cap
+    let .Some(text) = decode_prefix_utf8(raw.view_of(), byte_trunc) else {
+        return Preview {
+            path: item.path.clone(),
+            kind: PreviewKind.Binary,
+            lang: "",
+            summary: "non-UTF-8 data · ${human_size(real_len)}",
+            lines: [],
+            dir_items: [],
+            render_width: preview_w,
+        }
+    }
+
+    if is_markdown_name(item.name) {
+        let w = if preview_w > 4 { preview_w - 2 } else { 40 }
+        let rendered = md.to_ansi(text, w)
+        let (lines, line_trunc) = split_preview_lines(rendered, 260)
+        let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
+        let summary = "markdown · ${human_size(real_len)}$note"
+        return Preview { path: item.path.clone(), kind: PreviewKind.Markdown, lang: "md", summary, lines, dir_items: [], render_width: w }
+    }
+
+    let (lines, line_trunc) = split_preview_lines(text, 260)
+    let lang = detect_lang(item.name)
+    let prefix = if lang.is_empty() { "" } else { "$lang · " }
+    let note = if byte_trunc { " (first 48K)" } else if line_trunc { " (first 260 lines)" } else { "" }
+    let summary = "$prefix${lines.len()} lines · ${human_size(real_len)}$note"
+    Preview { path: item.path.clone(), kind: PreviewKind.Text, lang, summary, lines, dir_items: [], render_width: preview_w }
+}
+
+/// Walks subtree under `root` (respecting `.gitignore`, capped at `max_files`) for fuzzy jump.
+pub fn walk_subtree(root: str, show_hidden: bool, max_files: u64) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options {
+        roots: [root.clone()],
+        hidden: show_hidden,
+        no_ignore: false,
+        gitignore: walk.GitIgnorePolicy.RepoOnly,
+        max_depth: 0,
+        excludes: [],
+        enter_git: false,
+        sorted: true,
+    }
+    let w = walk.Walk.new(opts)
+    let out: Vec<str> = []
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    while w.next() is .Some(entry) {
+        if entry.kind is .Dir { continue }
+        let rel = if entry.path.starts_with(prefix) {
+            tail_owned(entry.path, prefix.len())
+        } else if entry.rel.starts_with("./") {
+            tail_owned(entry.rel, 2)
+        } else {
+            entry.rel.clone()
+        }
+        if !rel.is_empty() {
+            out.push(move rel)
+            if out.len() >= max_files { break }
+        }
+    }
+    out
+}
+
+// ---------- Safe filesystem mutations ----------
+
+priv fn is_valid_single_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if name.contains("/") || name.contains("\\") { return false }
+    for i in 0..name.len() {
+        if name.byte(i) == 0 { return false }
+    }
+    true
+}
+
+/// Creates a single new file or directory (trailing `/`) directly inside `dir`.
+/// Uses atomic exclusive creation (`OpenHow.CreateNew` / `create_dir_mode`) and forbids traversal.
+pub fn create_entry(dir: str, raw_name: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = raw_name.trim()
+    if name.is_empty() { return .Err("empty name") }
+    let want_dir = name.ends_with("/")
+    let clean = if want_dir {
+        let s = ""
+        s.push(name[0..(name.len() - 1)])
+        s
+    } else {
+        name.clone()
+    }
+    if !is_valid_single_name(clean) {
+        return .Err("invalid name '$raw_name' (single name only, no '/' or '..')")
+    }
+    let full = join_path(dir, clean)
+    if want_dir {
+        match (try std.sys.Fs.create_dir_mode(full, 0o755)) {
+            .Ok(_) => .Ok(full),
+            .Err(std.sys.IoError { kind, .. }) => match kind {
+                std.sys.IoKind.Exists => .Err("already exists: $clean"),
+                _ => .Err("could not create directory '$clean'"),
+            },
+        }
+    } else {
+        match (try std.sys.Fs.open(full, std.sys.OpenHow.CreateNew)) {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                .Ok(full)
+            },
+            .Err(std.sys.IoError { kind, .. }) => match kind {
+                std.sys.IoKind.Exists => .Err("already exists: $clean"),
+                _ => .Err("could not create file '$clean'"),
+            },
+        }
+    }
+}
+
+priv fn file_id_of(path: str, follow: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let os_p = std.path.OsPath.from_str(path)
+    let st_res = if follow { try std.sys.Fs.stat_follow_os(os_p) } else { try std.sys.Fs.stat_os(os_p) }
+    match st_res {
+        .Ok(st) => st.file_id(),
+        .Err(_) => .None,
+    }
+}
+
+/// Checks if `src` is identical to or an ancestor of `dest_dir` (including through symlink aliases).
+pub fn is_same_or_ancestor(src: str, dest_dir: str) -> bool needs { std.sys.Fs } {
+    let src_res = match (try std.sys.Fs.resolve(src)) { .Ok(r) => r, .Err(_) => std.path.normalize(src) }
+    let dst_res = match (try std.sys.Fs.resolve(dest_dir)) { .Ok(r) => r, .Err(_) => std.path.normalize(dest_dir) }
+    if src_res == dst_res || src_res == "/" { return true }
+    if dst_res.starts_with("$src_res/") { return true }
+
+    let .Some(src_id) = file_id_of(src, false) else { return false }
+    let cur = dst_res
+    let hops: u64 = 0
+    while hops < 64 {
+        if file_id_of(cur, true) is .Some(cid) {
+            if cid == src_id { return true }
+        }
+        if cur == "/" || cur.is_empty() { break }
+        let next = parent_of(cur)
+        if next == cur { break }
+        cur = next
+        hops += 1
+    }
+    false
+}
+
+/// True if `target` is root, matches any protected directory, or is an ancestor of any protected directory.
+pub fn is_protected_path(target: str, protected_dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+    let norm = std.path.normalize(target)
+    if norm == "/" || norm.is_empty() { return true }
+    for p in protected_dirs {
+        if p.is_empty() { continue }
+        if is_same_or_ancestor(target, p) { return true }
+    }
+    false
+}
+
+/// Pre-flights a tree before recursive copy or cross-device move: rejects non-UTF-8 entries,
+/// mount-point crossings (`st.dev != root_dev`), special files, and excessive depth.
+priv fn preflight_tree(path: str, root_dev: u64, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 48 { return .Err("directory nested too deeply") }
+    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path))) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("cannot stat $path"),
+    }
+    if root_dev != 0 && st.dev != 0 && st.dev != root_dev {
+        return .Err("refusing to cross mount boundary at ${base_name_of(path)}")
+    }
+    if st.kind is .Symlink || st.kind is .File {
+        return .Ok(())
+    }
+    if !(st.kind is .Dir) {
+        return .Err("cannot copy special file ${base_name_of(path)}")
+    }
+    let listing = match (try std.sys.Fs.list_lossless(path)) {
+        .Ok(l) => l,
+        .Err(_) => return .Err("cannot list ${base_name_of(path)}"),
+    }
+    if !listing.invalid.is_empty() {
+        return .Err("refusing copy/move: non-UTF-8 filename in ${base_name_of(path)}")
+    }
+    for e in listing.entries {
+        preflight_tree(join_path(path, e.name), root_dev, depth + 1)?
+    }
+    .Ok(())
+}
+
+/// Recursively copies `src` to nonexistent `dst`, preserving file permissions and symlinks,
+/// using streaming `Fs.copy_file_with` (no whole-file RAM buffering, no overwrite).
+priv fn copy_tree_exclusive(src: str, dst: str, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 48 { return .Err("directory nested too deeply") }
+    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("cannot stat $src"),
+    }
+    if st.kind is .Symlink {
+        let target = match (try std.sys.Fs.read_link(src)) {
+            .Ok(t) => t,
+            .Err(_) => return .Err("cannot read symlink ${base_name_of(src)}"),
+        }
+        return match (try std.sys.Fs.symlink(target, dst)) {
+            .Ok(_) => .Ok(()),
+            .Err(_) => .Err("cannot recreate symlink ${base_name_of(dst)}"),
+        }
+    }
+    if st.kind is .File {
+        let opts = std.sys.CopyOptions {
+            overwrite: std.sys.CopyOverwrite.FailIfExists,
+            mode: std.sys.CopyMode.Preserve,
+        }
+        return match (try std.sys.Fs.copy_file_with(src, dst, opts)) {
+            .Ok(_) => .Ok(()),
+            .Err(std.sys.IoError { kind, .. }) => match kind {
+                std.sys.IoKind.Exists => .Err("destination already exists: ${base_name_of(dst)}"),
+                _ => .Err("copy failed for ${base_name_of(src)}"),
+            },
+        }
+    }
+    if st.kind is .Dir {
+        let mode: u32 = if st.mode != 0 { (st.mode & 0o777u16).to_u32() | 0o700u32 } else { 0o755u32 }
+        match (try std.sys.Fs.create_dir_mode(dst, mode)) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("cannot create directory ${base_name_of(dst)}"),
+        }
+        let listing = match (try std.sys.Fs.list_lossless(src)) {
+            .Ok(l) => l,
+            .Err(_) => return .Err("cannot list ${base_name_of(src)}"),
+        }
+        if !listing.invalid.is_empty() {
+            return .Err("non-UTF-8 filename in ${base_name_of(src)}")
+        }
+        for e in listing.entries {
+            copy_tree_exclusive(join_path(src, e.name), join_path(dst, e.name), depth + 1)?
+        }
+        return .Ok(())
+    }
+    .Err("unsupported file kind: ${base_name_of(src)}")
+}
+
+priv fn cleanup_tree(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(path)) is .Err(_) { () }
+}
+
+priv fn cleanup_file(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(_) { () }
+}
+
+priv fn cleanup_os(path: std.path.OsPath) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_os(path)) is .Err(_) { () }
+}
+
+/// Copies `src` to `dst` using a sibling staging directory when `src` is a directory so partial
+/// failures never leave half-copied trees at `dst`.
+priv fn staged_copy(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("cannot stat ${base_name_of(src)}"),
+    }
+    preflight_tree(src, st.dev, 0)?
+    if !(st.kind is .Dir) {
+        return copy_tree_exclusive(src, dst, 0)
+    }
+    let par = parent_of(dst)
+    let (pid, nonce) = std.sys.Fs.temp_seed(base_name_of(dst))
+    let stage = join_path(par, ".eda-stage-$pid-$nonce")
+    match copy_tree_exclusive(src, stage, 0) {
+        .Err(why) => {
+            cleanup_tree(stage)
+            return .Err(why)
+        },
+        .Ok(_) => (),
+    }
+    if (try std.sys.Fs.exists(dst)) is .Ok(true) {
+        cleanup_tree(stage)
+        return .Err("destination appeared during copy: ${base_name_of(dst)}")
+    }
+    match (try std.sys.Fs.rename(stage, dst)) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => {
+            cleanup_tree(stage)
+            .Err("failed to publish copied directory ${base_name_of(dst)}")
+        },
+    }
+}
+
+/// Same-FS no-overwrite move where possible; only falls back to staged copy + remove on `EXDEV`.
+priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(dst)) is .Ok(true) {
+        return .Err("destination already exists: ${base_name_of(dst)}")
+    }
+    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("cannot stat ${base_name_of(src)}"),
+    }
+
+    // For regular files and symlinks on the same filesystem, hardlink + unlink is atomic no-replace.
+    if st.kind is .File || st.kind is .Symlink {
+        let src_os = std.path.OsPath.from_str(src)
+        let dst_os = std.path.OsPath.from_str(dst)
+        match (try std.sys.Fs.link_os(src_os, dst_os)) {
+            .Ok(_) => {
+                return match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(src))) {
+                    .Ok(_) => .Ok(()),
+                    .Err(_) => {
+                        cleanup_os(std.path.OsPath.from_str(dst))
+                        .Err("failed to unlink source ${base_name_of(src)}")
+                    },
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => match kind {
+                std.sys.IoKind.Exists => return .Err("destination already exists: ${base_name_of(dst)}"),
+                std.sys.IoKind.Other { code } => {
+                    if code == std.os.EXDEV {
+                        staged_copy(src, dst)?
+                        return match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(src))) {
+                            .Ok(_) => .Ok(()),
+                            .Err(_) => .Err("copied to destination, but could not remove source ${base_name_of(src)}"),
+                        }
+                    }
+                },
+                _ => (),
+            },
+        }
+    }
+
+    match (try std.sys.Fs.rename(src, dst)) {
+        .Ok(_) => .Ok(()),
+        .Err(std.sys.IoError { kind, .. }) => match kind {
+            std.sys.IoKind.Other { code } => {
+                if code != std.os.EXDEV {
+                    return .Err("rename failed for ${base_name_of(src)} (errno $code)")
+                }
+                // Cross-device move: preflighted staged copy, then remove original only after copy succeeds.
+                staged_copy(src, dst)?
+                match (try std.sys.Fs.remove_tree(src)) {
+                    .Ok(_) => .Ok(()),
+                    .Err(_) => .Err("copied across filesystems, but could not remove source ${base_name_of(src)}"),
+                }
+            },
+            std.sys.IoKind.Denied => .Err("permission denied moving ${base_name_of(src)}"),
+            std.sys.IoKind.Exists => .Err("destination already exists: ${base_name_of(dst)}"),
+            _ => .Err("cannot move ${base_name_of(src)}"),
+        },
+    }
+}
+
+pub fn rename_entry(old_path: str, new_name_raw: str, protected_dirs: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    if is_protected_path(old_path, protected_dirs) {
+        return .Err("refusing to rename protected directory")
+    }
+    let new_name = new_name_raw.trim()
+    if !is_valid_single_name(new_name) {
+        return .Err("invalid name '$new_name_raw'")
+    }
+    let dst = join_path(parent_of(old_path), new_name)
+    if dst == old_path { return .Ok(dst) }
+    move_entry_safe(old_path, dst)?
+    .Ok(dst)
+}
+
+priv fn unique_dest(dir: str, base: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cand = join_path(dir, base)
+    if (try std.sys.Fs.exists(cand)) is .Ok(false) { return .Ok(cand) }
+    let i: u64 = 1
+    while i < 1000 {
+        let alt = join_path(dir, "${base}.$i")
+        if (try std.sys.Fs.exists(alt)) is .Ok(false) { return .Ok(alt) }
+        i += 1
+    }
+    .Err("too many name collisions for $base")
+}
+
+pub fn paste_entries(sources: Vec<str>, dest_dir: str, cut: bool, protected_dirs: Vec<str>) -> BatchResult needs { std.sys.Fs } {
+    let succeeded: Vec<str> = []
+    let failed: Vec<str> = []
+    let last_err = ""
+    for src in sources {
+        if is_same_or_ancestor(src, dest_dir) {
+            failed.push(src.clone())
+            last_err = "cannot paste '${base_name_of(src)}' into itself or a descendant"
+            continue
+        }
+        if cut && is_protected_path(src, protected_dirs) {
+            failed.push(src.clone())
+            last_err = "refusing to move protected directory '${base_name_of(src)}'"
+            continue
+        }
+        let dst = match unique_dest(dest_dir, base_name_of(src)) {
+            .Ok(d) => d,
+            .Err(why) => { failed.push(src.clone()); last_err = why; continue },
+        }
+        let res = if cut { move_entry_safe(src, dst) } else { staged_copy(src, dst) }
+        match res {
+            .Ok(_) => succeeded.push(src.clone()),
+            .Err(why) => { failed.push(src.clone()); last_err = why },
+        }
+    }
+    BatchResult { succeeded, failed, last_err }
+}
+
+priv fn percent_encode_path(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            if std.text.Char.check(b.to_u32()) is .Some(ch) { out.push_char(ch) }
+        } else {
+            let hi = ((b >> 4) & 15).to_u64()
+            let lo = (b & 15).to_u64()
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    out
+}
+
+priv fn deletion_timestamp(now_ns: i64) -> str {
+    let secs = if now_ns > 0 { now_ns / 1_000_000_000 } else { 0 }
+    let days = secs / 86400
+    let rem = secs % 86400
+    let h = rem / 3600
+    let m = (rem % 3600) / 60
+    let s = rem % 60
+    let date = std.time.format_date(std.time.civil_from_days(days))
+    let hh = if h < 10 { "0$h" } else { "$h" }
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    "${date}T$hh:$mm:$ss"
+}
+
+/// Resolves the private FreeDesktop Trash root (`$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`).
+/// Returns `""` when neither is available (refusing shared `/tmp` fallbacks).
+pub fn resolve_trash_root(home: str, xdg_data_home: str) -> str {
+    if !xdg_data_home.is_empty() && xdg_data_home.starts_with("/") {
+        return join_path(std.path.normalize(xdg_data_home), "Trash")
+    }
+    if !home.is_empty() && home.starts_with("/") {
+        return join_path(std.path.normalize(home), ".local/share/Trash")
+    }
+    ""
+}
+
+priv fn write_trashinfo_exclusive(
+    info_dir: str,
+    files_dir: str,
+    base: str,
+    stamp: i64,
+    info_body: str,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let info_bytes = std.bytes.of_str(info_body)
+    let i: u64 = 0
+    while i < 1000 {
+        let name = if i == 0 { base.clone() } else { "${base}.${stamp}.$i" }
+        let info_path = join_path(info_dir, "$name.trashinfo")
+        let file_path = join_path(files_dir, name)
+        if (try std.sys.Fs.exists(file_path)) is .Ok(true) {
+            i += 1
+            continue
+        }
+        match (try std.sys.Fs.open(info_path, std.sys.OpenHow.CreateNew)) {
+            .Ok(fd) => {
+                let wrote = (try std.sys.Fs.write_all(fd, info_bytes.view_of())) is .Ok(_)
+                std.sys.Fs.close_quiet(move fd)
+                if !wrote {
+                    cleanup_file(info_path)
+                    return .Err("failed writing trashinfo for $base")
+                }
+                return .Ok((name, info_path))
+            },
+            .Err(std.sys.IoError { kind, .. }) => match kind {
+                std.sys.IoKind.Exists => { i += 1; continue },
+                _ => return .Err("cannot create trashinfo for $base"),
+            },
+        }
+    }
+    .Err("too many trash collisions for $base")
+}
+
+/// Moves `paths` into FreeDesktop Trash (`Trash/files` + `Trash/info/<name>.trashinfo`).
+pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_dirs: Vec<str>) -> BatchResult needs { std.sys.Fs } {
+    let succeeded: Vec<str> = []
+    let failed: Vec<str> = []
+    if trash_root.is_empty() {
+        for p in paths { failed.push(p.clone()) }
+        return BatchResult { succeeded, failed, last_err: "cannot trash: HOME and XDG_DATA_HOME are unset" }
+    }
+    let files_dir = join_path(trash_root, "files")
+    let info_dir = join_path(trash_root, "info")
+    if (try std.sys.Fs.make_dir_all(files_dir)) is .Err(_) || (try std.sys.Fs.make_dir_all(info_dir)) is .Err(_) {
+        for p in paths { failed.push(p.clone()) }
+        return BatchResult { succeeded, failed, last_err: "cannot initialize trash directories" }
+    }
+
+    let all_protected: Vec<str> = []
+    for p in protected_dirs { all_protected.push(p.clone()) }
+    all_protected.push(trash_root.clone())
+    all_protected.push(files_dir.clone())
+    all_protected.push(info_dir.clone())
+
+    let stamp = now_ns / 1_000_000_000
+    let del_date = deletion_timestamp(now_ns)
+    let last_err = ""
+
+    for src in paths {
+        if is_protected_path(src, all_protected) {
+            failed.push(src.clone())
+            last_err = "refusing to trash protected directory '${base_name_of(src)}'"
+            continue
+        }
+        let abs_src = match (try std.sys.Fs.resolve(src)) { .Ok(r) => r, .Err(_) => std.path.normalize(src) }
+        let base = base_name_of(src)
+        let info_body = "[Trash Info]\nPath=${percent_encode_path(abs_src)}\nDeletionDate=$del_date\n"
+        let (tname, info_path) = match write_trashinfo_exclusive(info_dir, files_dir, base, stamp, info_body) {
+            .Ok(pair) => pair,
+            .Err(why) => { failed.push(src.clone()); last_err = why; continue },
+        }
+        let dst_path = join_path(files_dir, tname)
+        match move_entry_safe(src, dst_path) {
+            .Ok(_) => succeeded.push(src.clone()),
+            .Err(why) => {
+                cleanup_file(info_path)
+                failed.push(src.clone())
+                last_err = why
+            },
+        }
+    }
+    BatchResult { succeeded, failed, last_err }
+}
+
+/// Persists single-letter bookmarks (`k\tpath`) in `$XDG_STATE_HOME/eda/bookmarks` or `~/.local/state/eda/bookmarks`.
+pub fn load_bookmarks(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return out }
+    for line in text.lines() {
+        if (try line.split_once("\t")) is .Ok(p) {
+            if p.before.len() == 1 && !p.after.is_empty() {
+                out.insert(p.before, p.after)
+            }
+        }
+    }
+    out
+}
+
+pub fn save_bookmarks(path: str, marks: Map<str, str>) -> bool needs { std.sys.Fs } {
+    let par = parent_of(path)
+    try {
+        std.sys.Fs.make_dir_all(par)?
+        let rows: Vec<str> = []
+        for k in marks.keys_view() {
+            if marks.get_view(k) is .Some(v) {
+                rows.push("$k\t$v\n")
+            }
+        }
+        rows.sort()
+        let body = std.text.join(rows, "")
+        let bytes = std.bytes.of_str(body)
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

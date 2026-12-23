@@ -1,0 +1,177 @@
+namespace eda
+
+priv fn press(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn ctrl_press(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+}
+
+test "formatting, editor argv quoting, and Unicode key classification" {
+    assert human_size(0) == "0B"
+    assert human_size(2048) == "2.0K"
+    assert format_mode(std.sys.FileKind.Dir, 0o755) == "drwxr-xr-x"
+    assert format_mode(std.sys.FileKind.File, 0o644) == "-rw-r--r--"
+    assert relative_time(100_000_000_000, 100_000_000_000 + 300_000_000_000) == "5m"
+    assert is_markdown_name("README.md")
+    assert detect_lang("main.blood") == "blood"
+
+    // Quoted $EDITOR parsing without shell evaluation.
+    let argv = parse_editor_argv("code --wait --user-data-dir '/tmp/my dir' \"arg two\"")
+    assert argv.len() == 5
+    assert argv[0] == "code" && argv[3] == "/tmp/my dir" && argv[4] == "arg two"
+
+    // Emoji and CJK accepted; Kitty PUA functional keys rejected.
+    assert is_printable_key(0x1F33F) // herb emoji
+    assert is_printable_key(0x679D)  // 枝
+    assert !is_printable_key(0xE000)
+    assert !is_printable_key(terminal.KEY_ENTER)
+    assert resolve_trash_root("", "") == ""
+    assert resolve_trash_root("/home/u", "/var/data") == "/var/data/Trash"
+}
+
+test "safety: traversal, self-paste, symlink alias, protected cwd, and FreeDesktop trash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-safe")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let dir = tmp.path().clone()
+        // Create traversal attempts must fail.
+        assert create_entry(dir, "../escape") is .Err(_)
+        assert create_entry(dir, "a/b") is .Err(_)
+        assert create_entry(dir, "./") is .Err(_)
+        assert create_entry(dir, "../") is .Err(_)
+        assert create_entry(dir, ".") is .Err(_)
+        assert create_entry(dir, "..") is .Err(_)
+
+        // Exclusive create succeeds once, fails Exists on duplicate.
+        assert create_entry(dir, "fresh.txt") is .Ok(_)
+        assert create_entry(dir, "fresh.txt") is .Err(_)
+        assert create_entry(dir, "folder/") is .Ok(_)
+        assert create_entry(dir, "folder/") is .Err(_)
+
+        // Self/descendant paste rejected, including through symlink alias.
+        let sub = join_path(dir, "folder/inner")
+        std.sys.Fs.create_dir(sub)?
+        let alias = join_path(dir, "folder_link")
+        std.sys.Fs.symlink(join_path(dir, "folder"), alias)?
+        assert is_same_or_ancestor(join_path(dir, "folder"), join_path(dir, "folder"))
+        assert is_same_or_ancestor(join_path(dir, "folder"), sub)
+        assert is_same_or_ancestor(join_path(dir, "folder"), join_path(alias, "inner"))
+        let bad_paste = paste_entries([join_path(dir, "folder")], sub, false, [dir.clone()])
+        assert bad_paste.succeeded.is_empty() && bad_paste.failed.len() == 1
+
+        // Protected cwd / ancestor cannot be trashed.
+        let trash_root = join_path(dir, "_trash")
+        let prot_res = trash_entries([join_path(dir, "folder")], trash_root, 1_700_000_000_000_000_000, [sub.clone()])
+        assert prot_res.succeeded.is_empty() && prot_res.failed.len() == 1
+
+        // FreeDesktop trash writes both files/<name> and info/<name>.trashinfo.
+        let ok_res = trash_entries([join_path(dir, "fresh.txt")], trash_root, 1_700_000_000_000_000_000, [dir.clone()])
+        assert ok_res.succeeded.len() == 1 && ok_res.failed.is_empty()
+        assert std.sys.Fs.exists(join_path(trash_root, "files/fresh.txt"))?
+        let info = std.sys.Fs.read_text(join_path(trash_root, "info/fresh.txt.trashinfo"))?
+        assert info.contains("[Trash Info]")
+        assert info.contains("Path=")
+        assert info.contains("DeletionDate=")
+    }
+}
+
+test "large file preview reads prefix cleanly without failing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-big")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let big_path = tmp.join("big.txt")?
+        let chunk = "0123456789abcdef0123456789abcdef\n"
+        let text = chunk.repeat(2000) // ~66 KB > 48 KB cap
+        std.sys.Fs.write_atomic(big_path, std.bytes.of_str(text).view_of())?
+        let (items, _) = list_directory(tmp.path(), false, SortMode.Name)
+        assert items.len() == 1
+        let p = load_preview(items[0], false, SortMode.Name, 50)
+        assert p.kind is PreviewKind.Text
+        assert p.summary.contains("first 48K")
+        assert p.lines.len() > 100
+    }
+}
+
+test "navigation, stale tab invalidation, read-only gating, goto rev, and narrow rendering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-ui")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let sub = tmp.join("sub")?
+        std.sys.Fs.create_dir(sub)?
+        std.sys.Fs.write_atomic(tmp.join(".secret")?, std.bytes.of_str("dot\n").view_of())?
+        std.sys.Fs.write_atomic(tmp.join("README.md")?, std.bytes.of_str("# Hello\n\n- **item** one\n").view_of())?
+        std.sys.Fs.write_atomic(tmp.join("app.blood")?, std.bytes.of_str("namespace demo\npub fn hi() -> u64 { 1 }\n").view_of())?
+        std.sys.Fs.write_atomic(tmp.join("sub/deep.py")?, std.bytes.of_str("def x():\n    return 9\n").view_of())?
+
+        // Invalid start path returns Err instead of empty state.
+        let bad_opts = default_options()
+        bad_opts.start_dir = tmp.join("does-not-exist")?
+        let env0 = HostEnv { home: "", xdg_config: "", xdg_data: "", xdg_state: "" }
+        assert Browser.open(bad_opts, env0, 1_700_000_000_000_000_000) is .Err(_)
+
+        let opts = default_options()
+        opts.start_dir = tmp.path().clone()
+        let .Ok(b) = Browser.open(opts, env0, 1_700_000_000_000_000_000) else {
+            assert false
+            return
+        }
+        b.trash_root = tmp.join("_trash")?
+        b.bookmarks_file = tmp.join("_bookmarks")?
+
+        // Open tab 2, toggle dotfiles in tab 2, switch back to tab 1 -> tab 1 must reload (not stay stale).
+        let _ = b.handle_event(press('t'), "", 16, 15, 20, 38, 2, 16)
+        assert b.tabs.len() == 2 && b.active_tab == 1
+        let _ = b.handle_event(press('.'), "", 16, 15, 20, 38, 2, 16)
+        assert b.tabs[1].visible.len() == 4
+        let _ = b.handle_event(press('1'), "", 16, 15, 20, 38, 2, 16)
+        assert b.active_tab == 0 && b.tabs[0].visible.len() == 4
+
+        // Pressing gg at index 0 must still increment rev so the goto popup clears.
+        let _ = b.handle_event(press('g'), "", 16, 15, 20, 38, 2, 16)
+        assert b.mode is InputMode.GotoChord
+        let rev_before = b.rev
+        let _ = b.handle_event(press('g'), "", 16, 15, 20, 38, 2, 16)
+        assert b.mode is InputMode.Normal
+        assert b.rev > rev_before
+
+        // Bracketed paste inserts into Filter.
+        let _ = b.handle_event(press('/'), "", 16, 15, 20, 38, 2, 16)
+        let _ = b.handle_event(terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 4 } }, "app\nignored", 16, 15, 20, 38, 2, 16)
+        assert b.tabs[0].filter == "app"
+        assert b.tabs[0].visible.len() == 1
+        let _ = b.handle_event(press(terminal.KEY_ESCAPE), "", 16, 15, 20, 38, 2, 16)
+
+        // Read-only blocks bookmarks, editor, shell, create, rename, and trash.
+        b.read_only = true
+        let _ = b.handle_event(press('m'), "", 16, 15, 20, 38, 2, 16)
+        assert b.mode is InputMode.Normal && b.status_msg.contains("read-only")
+        let _ = b.handle_event(press('S'), "", 16, 15, 20, 38, 2, 16)
+        assert b.external is ExternalAction.None && b.status_msg.contains("read-only")
+        let _ = b.handle_event(press('e'), "", 16, 15, 20, 38, 2, 16)
+        assert b.external is ExternalAction.None
+
+        // Rendering at 1x1, 27x10 (with FuzzyJump fallback), and 100x26 (with syntax preview) must not panic.
+        let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+        let u1 = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, 1, 1)
+        let _ = draw_browser(mut u1, mut b)
+        assert u1.present(b.rev) > 0
+
+        b.mode = InputMode.FuzzyJump
+        let u2 = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, 27, 10)
+        let _ = draw_browser(mut u2, mut b)
+        assert u2.present(b.rev) > 0
+
+        b.mode = InputMode.Normal
+        let u3 = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, 100, 26)
+        let _ = draw_browser(mut u3, mut b)
+        assert u3.present(b.rev) > 0
+
+        // Ctrl-Z requests Suspend action cleanly.
+        let _ = b.handle_event(ctrl_press('z'), "", 16, 15, 20, 38, 2, 16)
+        assert b.external is ExternalAction.Suspend
+    }
+}
