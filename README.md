@@ -11,7 +11,7 @@
 
 `eda` (Japanese *branch*) is a 3-pane terminal file manager inspired by `ranger`, `yazi`, and `nnn`, built on Blood's first-party `terminal`, `git`, `md`, `syntax`, `fuzzy`, `image`, and `walk` packages with zero external C libraries.
 
-> **Pre-alpha note:** Tested on **Blood 0.0.19** (Linux x86-64). Blood is early pre-alpha and changes quickly before 1.0.
+> **Pre-alpha note:** Tested on **Blood 0.0.20** (Linux x86-64). Blood is early pre-alpha and changes quickly before 1.0.
 
 ## Features
 
@@ -63,7 +63,7 @@
 
 ## Build and install
 
-Requires [Blood 0.0.19](https://github.com/anomalyco/blood) and Clang 16+ on Linux or macOS.
+Requires [Blood 0.0.20](https://github.com/anomalyco/blood) and Clang 16+ on Linux or macOS.
 
 ```sh
 git clone https://github.com/ashaney/eda.git
