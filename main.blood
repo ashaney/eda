@@ -281,6 +281,24 @@ priv fn open_default(path: str) -> str needs { std.sys.Env, std.sys.Process } {
     }
 }
 
+/// How long a copy waits for tmux before printing the clipboard sequence instead.
+priv const TMUX_LIMIT_NS: u64 = 1_000_000_000
+
+/// Hands `text` to the tmux Eda runs in, which keeps it as a buffer and sets the terminal's
+/// clipboard. A clipboard sequence printed by Eda would not get through tmux's default settings.
+/// Returns false outside tmux, and when tmux is too old for `load-buffer -w` (before 3.2).
+priv fn copy_with_tmux(text: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if (std.sys.Env.var("TMUX") ?? "").is_empty() { return false }
+    let cmd = std.sys.command("tmux")
+    cmd.args = ["load-buffer", "-w", "-"]
+    cmd.cwd = "/"
+    cmd.timeout_ns = TMUX_LIMIT_NS
+    let .Ok(child) = (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) else { return false }
+    let sent = (try child.write_all(std.bytes.of_str(text).view_of())) is .Ok(_)
+    let exit = try std.sys.IoChild.close_exit(move child)
+    sent && exit is .Ok(std.sys.Exit.Code { code: 0 })
+}
+
 priv fn paste_from_rx(u: terminal.Screen, span: std.bytes.Span) -> str {
     let raw = u.rx.view_of()
     let lo = span.off.to_u64()
@@ -452,10 +470,11 @@ priv fn run_session_once(
             break
         }
 
-        if b.pending_yank is .Some(text) {
+        if std.mem.replace(mut b.pending_yank, .None) is .Some(text) {
             let seq = terminal.clip_seq_for(text, u.caps.mux)
-            b.pending_yank = .None
-            if seq.is_empty() {
+            if copy_with_tmux(text) {
+                b.status_msg = "sent to clipboard (tmux)"
+            } else if seq.is_empty() {
                 b.status_msg = "clipboard payload too large for OSC 52"
             } else {
                 let seq_bytes = std.bytes.of_str(seq)

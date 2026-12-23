@@ -57,7 +57,7 @@
 ### Work with your shell
 
 - **Editor, shell, and apps:** open a file in `$EDITOR` (`e` or `Enter`) or its default app (`o`), start `$SHELL` in the current folder (`S`), or suspend with `Ctrl-z`.
-- **Clipboard:** `yp` copies the path of the item, or of everything marked, and `yn` copies its name. It uses OSC 52, so it works over SSH. Inside tmux, add `set -g allow-passthrough on` to `~/.tmux.conf` first.
+- **Clipboard:** `yp` copies the path of the item, or of everything marked, and `yn` copies its name. Both work over SSH (OSC 52) and inside tmux. Only when you SSH from inside tmux to the machine Eda runs on, add `set -g allow-passthrough on` to the `~/.tmux.conf` you connect from.
 - **`cd` on quit:** `eda --init` prints a shell function that leaves you in the folder where you quit.
 - **File picker:** `--pick` and `--choose-file` hand the chosen files to a script or an editor. Mark several to pick them together; `--print0` separates them with NUL bytes.
 
