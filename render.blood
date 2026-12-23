@@ -234,6 +234,8 @@ priv fn apply_sgr_params(c: Palette, cur: terminal.Style, params: Vec<u64>) -> t
         } else if p == 22 {
             attr = terminal.attr_without(attr, terminal.ATTR_BOLD)
             attr = terminal.attr_without(attr, terminal.ATTR_DIM)
+            // Dimming also turned the ink grey.
+            if fg == c.ash { fg = c.washi }
         } else if p == 23 {
             attr = terminal.attr_without(attr, terminal.ATTR_ITALIC)
         } else if p == 24 {

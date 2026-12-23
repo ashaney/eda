@@ -1482,12 +1482,18 @@ pub fn paste_entries(sources: Vec<str>, dest_dir: str, cut: bool, protected_dirs
     let dests: Vec<str> = []
     let failed: Vec<str> = []
     let last_err = ""
+    let here = file_id_of(dest_dir, true)
     for src in sources {
         let _ = progress.item.fetch_add(1, std.sync.Ordering.Relaxed)
         if progress.stopped() { failed.push(src.clone()); last_err = "stopped"; continue }
         if is_same_or_ancestor(src, dest_dir) {
             failed.push(src.clone())
             last_err = "cannot paste '${base_name_of(src)}' into itself or a descendant"
+            continue
+        }
+        if cut && here is .Some(_) && file_id_of(parent_of(src), true) == here {
+            failed.push(src.clone())
+            last_err = "'${base_name_of(src)}' is already in this folder"
             continue
         }
         if cut && is_protected_path(src, protected_dirs) {

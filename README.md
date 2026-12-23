@@ -22,7 +22,7 @@
 - **Live updates:** files created, changed, or deleted by other programs show up on their own, with the cursor and scroll kept in place (inotify on Linux, a once-a-second check elsewhere).
 - **Git awareness (`pkg/git`):** displays the active branch and dirty count in the top bar, `M`/`A`/`?`/`D`/`!` badges next to changed files, and `·` on dirty folders.
 - **Rich previews:**
-  - Rendered GFM Markdown (`pkg/md`) with styled headings, lists, and emphasis.
+  - Rendered GFM Markdown (`pkg/md`) with styled headings, lists, quotes, tables, and emphasis.
   - Stateful syntax highlighting with line numbers (`pkg/syntax`) for `.blood`, `.rs`, `.py`, `.sh`, `.json`, `.js`/`.ts`, `.c`/`.h`, `.sql`, and `.diff`.
   - Bounded prefix reads (first 48 KiB / 260 lines) so large files and binaries preview cleanly without exhausting RAM or blocking on special files.
   - Pictures drawn in the terminal's own cells (`pkg/image`): PNG, JPEG, GIF, WebP, BMP, QOI, and PPM, turned upright by their EXIF data. No graphics protocol needed; Ghostty, kitty, and WezTerm get the finest detail.
@@ -35,9 +35,9 @@
 - **Safe file mutations:**
   - Atomic exclusive create (`a`, end with `/` for directories, traversal rejected).
   - Bulk rename: mark items and press `R` to edit all their names in `$EDITOR`. Items may trade names, and nothing changes if any new name would clash.
-  - Non-overwriting rename (`R`), streaming permission-preserving copy (`yy` + `p`), and move (`dd` + `p`) with self/descendant, symlink-alias, and mount-boundary guards.
+  - Non-overwriting rename (`R`), streaming permission-preserving copy (`yy` + `p`), and move (`dd` + `p`) with self/descendant, symlink-alias, and mount-boundary guards. Moving an item into the folder it is already in leaves it alone; copying it there makes a duplicate such as `notes.txt.1`.
   - FreeDesktop Trash (`D`) writing both `Trash/files/<name>` and `Trash/info/<name>.trashinfo` under `$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`.
-  - `--read-only` disables all file mutations, bookmark writes, `$EDITOR`, and `$SHELL` (while leaving navigation and OSC 52 clipboard yank available).
+  - `--read-only` disables all file mutations, undo, bookmark and `z` history writes, `$EDITOR`, `$SHELL`, and `o` (while leaving navigation and OSC 52 clipboard yank available).
 
 ## Build and install
 

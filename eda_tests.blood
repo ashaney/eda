@@ -62,6 +62,14 @@ test "safety: traversal, self-paste, symlink alias, protected cwd, and FreeDeskt
         let bad_paste = paste_entries([join_path(dir, "folder")], sub, false, [dir.clone()], CopyProgress.new())
         assert bad_paste.succeeded.is_empty() && bad_paste.failed.len() == 1
 
+        // Moving something to the folder it is in leaves it alone, also through an alias of that folder.
+        assert create_entry(join_path(dir, "folder"), "kept.txt") is .Ok(_)
+        for dest in [join_path(dir, "folder"), alias.clone()] {
+            let stay = paste_entries([join_path(dir, "folder/kept.txt")], dest, true, [], CopyProgress.new())
+            assert stay.succeeded.is_empty() && stay.last_err == "'kept.txt' is already in this folder"
+        }
+        assert names_in(join_path(dir, "folder")) == "inner kept.txt"
+
         // Protected cwd / ancestor cannot be trashed.
         let trash_root = join_path(dir, "_trash")
         let prot_res = trash_entries([join_path(dir, "folder")], trash_root, 1_700_000_000_000_000_000, [sub.clone()], CopyProgress.new())
@@ -633,5 +641,25 @@ test "pictures fit the pane, turn upright, and fall back when they are broken" {
         assert shots[1].picture.pixels[0] > 200 && shots[1].picture.pixels[119 * 60 * 4] < 60
         assert shots[2].kind is PreviewKind.Binary
         assert shots[3].kind is PreviewKind.Text
+    }
+}
+
+test "Markdown text after a dimmed bullet goes back to the normal ink" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-md")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.write_atomic(tmp.join("a.md")?, std.bytes.of_str("before\n\n- item\n\nafter\n").view_of())?
+        let b = open_at(tmp.path())?
+        b.refresh_preview()
+        let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+        let u = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, 100, 26)
+        let lay = draw_browser(mut u, mut b)
+        let x = lay.right_x + 2
+        let y = lay.list_y + 1
+        assert terminal.cell_text(u.grid, x + 2, y + 2) == "i" && terminal.cell_text(u.grid, x, y + 4) == "a"
+        let plain = terminal.cell_style(u.grid, x, y)
+        assert terminal.cell_style(u.grid, x, y + 2) != plain
+        assert terminal.cell_style(u.grid, x + 2, y + 2) == plain
+        assert terminal.cell_style(u.grid, x, y + 4) == plain
     }
 }
