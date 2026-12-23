@@ -1,20 +1,62 @@
 namespace eda
 
 /// Sumi & vermilion palette (24-bit truecolor; `pkg/terminal` downgrades cleanly on 256-color/ANSI).
-priv fn c_bar_bg() -> terminal.Color { terminal.rgb(26, 26, 31) }
-priv fn c_sel_bg() -> terminal.Color { terminal.rgb(42, 42, 50) }
-priv fn c_popup_bg() -> terminal.Color { terminal.rgb(30, 30, 36) }
-priv fn c_border() -> terminal.Color { terminal.rgb(74, 74, 86) }
-priv fn c_washi() -> terminal.Color { terminal.rgb(232, 229, 222) }
-priv fn c_ash() -> terminal.Color { terminal.rgb(138, 136, 130) }
-priv fn c_dim() -> terminal.Color { terminal.rgb(96, 96, 106) }
-priv fn c_vermilion() -> terminal.Color { terminal.rgb(217, 83, 79) }
-priv fn c_indigo() -> terminal.Color { terminal.rgb(130, 170, 232) }
-priv fn c_sage() -> terminal.Color { terminal.rgb(142, 192, 124) }
-priv fn c_teal() -> terminal.Color { terminal.rgb(115, 196, 196) }
-priv fn c_amber() -> terminal.Color { terminal.rgb(230, 180, 90) }
-priv fn c_violet() -> terminal.Color { terminal.rgb(186, 148, 224) }
-priv fn c_rose() -> terminal.Color { terminal.rgb(210, 124, 124) }
+@derive(Copy)
+priv struct Palette {
+    bar_bg: terminal.Color
+    sel_bg: terminal.Color
+    popup_bg: terminal.Color
+    border: terminal.Color
+    washi: terminal.Color
+    ash: terminal.Color
+    dim: terminal.Color
+    vermilion: terminal.Color
+    indigo: terminal.Color
+    sage: terminal.Color
+    teal: terminal.Color
+    amber: terminal.Color
+    violet: terminal.Color
+    rose: terminal.Color
+}
+
+priv fn dark_palette() -> Palette {
+    Palette {
+        bar_bg: terminal.rgb(26, 26, 31),
+        sel_bg: terminal.rgb(42, 42, 50),
+        popup_bg: terminal.rgb(30, 30, 36),
+        border: terminal.rgb(74, 74, 86),
+        washi: terminal.rgb(232, 229, 222),
+        ash: terminal.rgb(138, 136, 130),
+        dim: terminal.rgb(96, 96, 106),
+        vermilion: terminal.rgb(217, 83, 79),
+        indigo: terminal.rgb(130, 170, 232),
+        sage: terminal.rgb(142, 192, 124),
+        teal: terminal.rgb(115, 196, 196),
+        amber: terminal.rgb(230, 180, 90),
+        violet: terminal.rgb(186, 148, 224),
+        rose: terminal.rgb(210, 124, 124),
+    }
+}
+
+/// The same inks darkened until each reads at 4.5:1 or better on white, except the faint `dim` and `border`.
+priv fn light_palette() -> Palette {
+    Palette {
+        bar_bg: terminal.rgb(236, 233, 226),
+        sel_bg: terminal.rgb(224, 219, 208),
+        popup_bg: terminal.rgb(246, 243, 237),
+        border: terminal.rgb(186, 181, 172),
+        washi: terminal.rgb(40, 38, 34),
+        ash: terminal.rgb(98, 95, 89),
+        dim: terminal.rgb(118, 115, 110),
+        vermilion: terminal.rgb(176, 44, 40),
+        indigo: terminal.rgb(36, 82, 166),
+        sage: terminal.rgb(48, 104, 38),
+        teal: terminal.rgb(10, 102, 108),
+        amber: terminal.rgb(140, 82, 0),
+        violet: terminal.rgb(108, 62, 166),
+        rose: terminal.rgb(164, 56, 62),
+    }
+}
 
 priv fn sat_sub(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0 }
@@ -65,57 +107,57 @@ priv fn shorten_home(path: str, home: str) -> str {
     path.clone()
 }
 
-priv fn item_style(it: Item, selected: bool) -> terminal.Style {
-    let bg = if selected { c_sel_bg() } else { terminal.Color.Default }
+priv fn item_style(c: Palette, it: Item, selected: bool) -> terminal.Style {
+    let bg = if selected { c.sel_bg } else { terminal.Color.Default }
     let fg = if it.is_dir {
-        c_indigo()
+        c.indigo
     } else if it.is_symlink {
-        c_teal()
+        c.teal
     } else if it.is_exec {
-        c_sage()
+        c.sage
     } else {
-        c_washi()
+        c.washi
     }
     let attr = if selected || it.is_dir { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
     terminal.style_full(fg, bg, attr)
 }
 
-priv fn git_badge_style(badge: str, bg: terminal.Color) -> terminal.Style {
-    let fg = if badge == "M" { c_amber() }
-        else if badge == "A" || badge == "R" { c_sage() }
-        else if badge == "?" { c_rose() }
-        else if badge == "!" || badge == "D" { c_vermilion() }
-        else { c_ash() }
+priv fn git_badge_style(c: Palette, badge: str, bg: terminal.Color) -> terminal.Style {
+    let fg = if badge == "M" { c.amber }
+        else if badge == "A" || badge == "R" { c.sage }
+        else if badge == "?" { c.rose }
+        else if badge == "!" || badge == "D" { c.vermilion }
+        else { c.ash }
     terminal.style_full(fg, bg, terminal.ATTR_BOLD)
 }
 
-priv fn tone_style(tone: syntax.Tone) -> terminal.Style {
+priv fn tone_style(c: Palette, tone: syntax.Tone) -> terminal.Style {
     match tone {
-        syntax.Tone.Keyword => terminal.style_full(c_violet(), terminal.Color.Default, terminal.ATTR_BOLD),
-        syntax.Tone.StringLit => terminal.style_fg(c_sage()),
-        syntax.Tone.Comment => terminal.style_fg(c_dim()),
-        syntax.Tone.Number => terminal.style_fg(c_amber()),
-        syntax.Tone.Type => terminal.style_fg(c_teal()),
-        syntax.Tone.Function => terminal.style_fg(c_indigo()),
-        syntax.Tone.Constant => terminal.style_fg(c_amber()),
-        syntax.Tone.Addition => terminal.style_fg(c_sage()),
-        syntax.Tone.Deletion => terminal.style_fg(c_vermilion()),
-        syntax.Tone.Info => terminal.style_fg(c_teal()),
-        syntax.Tone.Operator => terminal.style_fg(c_ash()),
-        _ => terminal.style_fg(c_washi()),
+        syntax.Tone.Keyword => terminal.style_full(c.violet, terminal.Color.Default, terminal.ATTR_BOLD),
+        syntax.Tone.StringLit => terminal.style_fg(c.sage),
+        syntax.Tone.Comment => terminal.style_fg(c.dim),
+        syntax.Tone.Number => terminal.style_fg(c.amber),
+        syntax.Tone.Type => terminal.style_fg(c.teal),
+        syntax.Tone.Function => terminal.style_fg(c.indigo),
+        syntax.Tone.Constant => terminal.style_fg(c.amber),
+        syntax.Tone.Addition => terminal.style_fg(c.sage),
+        syntax.Tone.Deletion => terminal.style_fg(c.vermilion),
+        syntax.Tone.Info => terminal.style_fg(c.teal),
+        syntax.Tone.Operator => terminal.style_fg(c.ash),
+        _ => terminal.style_fg(c.washi),
     }
 }
 
-priv fn draw_pane_frame(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, title: str, active: bool) {
+priv fn draw_pane_frame(mut g: terminal.Grid, c: Palette, x: u64, y: u64, w: u64, h: u64, title: str, active: bool) {
     if w < 3 || h < 3 { return }
     let area = ui.tokens.Area { x: x.to_u16(), y: y.to_u16(), w: w.to_u16(), h: h.to_u16() }
-    let bst = terminal.style_fg(if active { c_vermilion() } else { c_border() })
+    let bst = terminal.style_fg(if active { c.vermilion } else { c.border })
     terminal.draw_box(mut g, area, terminal.Border.Rounded, bst)
     if !title.is_empty() && w > 5 {
         let tst = if active {
-            terminal.style_full(c_washi(), terminal.Color.Default, terminal.ATTR_BOLD)
+            terminal.style_full(c.washi, terminal.Color.Default, terminal.ATTR_BOLD)
         } else {
-            terminal.style_fg(c_ash())
+            terminal.style_fg(c.ash)
         }
         let _ = terminal.put_str_clipped(mut g, x + 2, y, sat_sub(w, 4), " $title ", tst)
     }
@@ -123,6 +165,7 @@ priv fn draw_pane_frame(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, ti
 
 priv fn draw_item_row(
     mut g: terminal.Grid,
+    c: Palette,
     x: u64,
     y: u64,
     w: u64,
@@ -133,8 +176,8 @@ priv fn draw_item_row(
     meta_txt: str,
 ) {
     if w == 0 { return }
-    let st = item_style(it, selected)
-    let bg = if selected { c_sel_bg() } else { terminal.Color.Default }
+    let st = item_style(c, it, selected)
+    let bg = if selected { c.sel_bg } else { terminal.Color.Default }
     let row_area = ui.tokens.Area { x: x.to_u16(), y: y.to_u16(), w: w.to_u16(), h: 1 }
     terminal.clear_rect(mut g, row_area, st)
 
@@ -142,17 +185,17 @@ priv fn draw_item_row(
     let end_x = x + w
 
     if selected {
-        let _ = terminal.put_str_clipped(mut g, col, y, 1, "▸", terminal.style_full(c_vermilion(), bg, terminal.ATTR_BOLD))
+        let _ = terminal.put_str_clipped(mut g, col, y, 1, "▸", terminal.style_full(c.vermilion, bg, terminal.ATTR_BOLD))
     } else if marked {
-        let _ = terminal.put_str_clipped(mut g, col, y, 1, "●", terminal.style_full(c_vermilion(), bg, terminal.ATTR_BOLD))
+        let _ = terminal.put_str_clipped(mut g, col, y, 1, "●", terminal.style_full(c.vermilion, bg, terminal.ATTR_BOLD))
     }
     col += 1
 
     if marked && selected && col < end_x {
-        let _ = terminal.put_str_clipped(mut g, col, y, 1, "●", terminal.style_full(c_vermilion(), bg, terminal.ATTR_BOLD))
+        let _ = terminal.put_str_clipped(mut g, col, y, 1, "●", terminal.style_full(c.vermilion, bg, terminal.ATTR_BOLD))
         col += 1
     } else if !git_badge.is_empty() && col < end_x {
-        let _ = terminal.put_str_clipped(mut g, col, y, 1, git_badge, git_badge_style(git_badge, bg))
+        let _ = terminal.put_str_clipped(mut g, col, y, 1, git_badge, git_badge_style(c, git_badge, bg))
         col += 1
     } else if col < end_x {
         col += 1
@@ -162,34 +205,34 @@ priv fn draw_item_row(
     let meta_w = if !meta_txt.is_empty() && w > 22 { std.text.str_width(meta_txt) + 1 } else { 0 }
     let avail = sat_sub(end_x, col + meta_w)
     if avail > 0 {
-        let label = "${terminal.sanitize(it.name)}$suffix"
+        let label = "${shown(it.name)}$suffix"
         let _ = terminal.put_str_clipped(mut g, col, y, avail, label, st)
     }
     if meta_w > 0 && end_x >= meta_w {
-        let mst = terminal.style_fg_bg(c_ash(), bg)
+        let mst = terminal.style_fg_bg(c.ash, bg)
         let _ = terminal.put_str_clipped(mut g, end_x - meta_w, y, meta_w, meta_txt, mst)
     }
 }
 
-priv fn apply_sgr_params(cur: terminal.Style, params: Vec<u64>) -> terminal.Style {
+priv fn apply_sgr_params(c: Palette, cur: terminal.Style, params: Vec<u64>) -> terminal.Style {
     let fg = cur.fg
     let bg = cur.bg
     let attr = cur.attr
     if params.is_empty() {
-        return terminal.style_fg(c_washi())
+        return terminal.style_fg(c.washi)
     }
     let i: u64 = 0
     while i < params.len() {
         let p = params[i]
         if p == 0 {
-            fg = c_washi()
+            fg = c.washi
             bg = terminal.Color.Default
             attr = terminal.ATTR_NONE
         } else if p == 1 {
             attr = terminal.attr_with(attr, terminal.ATTR_BOLD)
         } else if p == 2 {
             attr = terminal.attr_with(attr, terminal.ATTR_DIM)
-            fg = c_ash()
+            fg = c.ash
         } else if p == 3 {
             attr = terminal.attr_with(attr, terminal.ATTR_ITALIC)
         } else if p == 4 {
@@ -204,26 +247,26 @@ priv fn apply_sgr_params(cur: terminal.Style, params: Vec<u64>) -> terminal.Styl
         } else if p == 24 {
             attr = terminal.attr_without(attr, terminal.ATTR_UNDERLINE)
         } else if p == 39 {
-            fg = c_washi()
+            fg = c.washi
         } else if p >= 30 && p <= 37 {
             let idx = p - 30
-            fg = if idx == 1 { c_vermilion() }
-                else if idx == 2 { c_sage() }
-                else if idx == 3 { c_amber() }
-                else if idx == 4 { c_indigo() }
-                else if idx == 5 { c_violet() }
-                else if idx == 6 { c_teal() }
-                else { c_washi() }
+            fg = if idx == 1 { c.vermilion }
+                else if idx == 2 { c.sage }
+                else if idx == 3 { c.amber }
+                else if idx == 4 { c.indigo }
+                else if idx == 5 { c.violet }
+                else if idx == 6 { c.teal }
+                else { c.washi }
         } else if p >= 90 && p <= 97 {
             let idx = p - 90
-            fg = if idx == 0 { c_ash() }
-                else if idx == 1 { c_vermilion() }
-                else if idx == 2 { c_sage() }
-                else if idx == 3 { c_amber() }
-                else if idx == 4 { c_indigo() }
-                else if idx == 5 { c_violet() }
-                else if idx == 6 { c_teal() }
-                else { c_washi() }
+            fg = if idx == 0 { c.ash }
+                else if idx == 1 { c.vermilion }
+                else if idx == 2 { c.sage }
+                else if idx == 3 { c.amber }
+                else if idx == 4 { c.indigo }
+                else if idx == 5 { c.violet }
+                else if idx == 6 { c.teal }
+                else { c.washi }
         } else if p == 38 && i + 2 < params.len() && params[i + 1] == 5 {
             fg = terminal.ansi(params[i + 2].to_u8())
             i += 2
@@ -237,7 +280,7 @@ priv fn apply_sgr_params(cur: terminal.Style, params: Vec<u64>) -> terminal.Styl
 }
 
 /// Paints an ANSI-styled line (from `md.to_ansi`) onto `Grid` using grapheme-aware `put_str_range`.
-priv fn draw_ansi_line(mut g: terminal.Grid, x: u64, y: u64, max_cols: u64, line: str, start_style: terminal.Style) -> terminal.Style {
+priv fn draw_ansi_line(mut g: terminal.Grid, c: Palette, x: u64, y: u64, max_cols: u64, line: str, start_style: terminal.Style) -> terminal.Style {
     let st = start_style
     let col = x
     let end_col = x + max_cols
@@ -263,7 +306,7 @@ priv fn draw_ansi_line(mut g: terminal.Grid, x: u64, y: u64, max_cols: u64, line
                 } else if b >= 0x40 && b <= 0x7E {
                     if b == 'm' {
                         if has_num || !params.is_empty() { params.push(cur) }
-                        st = apply_sgr_params(st, params)
+                        st = apply_sgr_params(c, st, params)
                     }
                     j += 1
                     break
@@ -286,20 +329,20 @@ priv fn draw_ansi_line(mut g: terminal.Grid, x: u64, y: u64, max_cols: u64, line
     st
 }
 
-priv fn draw_markdown_preview(mut g: terminal.Grid, x: u64, y0: u64, w: u64, h: u64, p: Preview, scroll: u64) {
-    let _ = terminal.put_str_clipped(mut g, x, y0, w, terminal.sanitize(p.summary), terminal.style_fg(c_teal()))
+priv fn draw_markdown_preview(mut g: terminal.Grid, c: Palette, x: u64, y0: u64, w: u64, h: u64, p: Preview, scroll: u64) {
+    let _ = terminal.put_str_clipped(mut g, x, y0, w, shown(p.summary), terminal.style_fg(c.teal))
     if h <= 1 { return }
     let body_rows = h - 1
-    let st = terminal.style_fg(c_washi())
+    let st = terminal.style_fg(c.washi)
     for row_i in 0..body_rows {
         let li = scroll + row_i
         if li >= p.lines.len() { break }
-        st = draw_ansi_line(mut g, x, y0 + 1 + row_i, w, p.lines[li], st)
+        st = draw_ansi_line(mut g, c, x, y0 + 1 + row_i, w, p.lines[li], st)
     }
 }
 
-priv fn draw_syntax_preview(mut g: terminal.Grid, x: u64, y0: u64, w: u64, h: u64, p: Preview, scroll: u64) {
-    let _ = terminal.put_str_clipped(mut g, x, y0, w, terminal.sanitize(p.summary), terminal.style_fg(c_teal()))
+priv fn draw_syntax_preview(mut g: terminal.Grid, c: Palette, x: u64, y0: u64, w: u64, h: u64, p: Preview, scroll: u64) {
+    let _ = terminal.put_str_clipped(mut g, x, y0, w, shown(p.summary), terminal.style_fg(c.teal))
     if h <= 1 { return }
 
     let lexer = syntax.start(p.lang)
@@ -314,8 +357,8 @@ priv fn draw_syntax_preview(mut g: terminal.Grid, x: u64, y0: u64, w: u64, h: u6
     let gutter: u64 = if w > 14 { 5 } else { 0 }
     let code_x = x + gutter
     let code_w = sat_sub(w, gutter)
-    let gutter_st = terminal.style_fg(c_dim())
-    let plain_st = terminal.style_fg(c_washi())
+    let gutter_st = terminal.style_fg(c.dim)
+    let plain_st = terminal.style_fg(c.washi)
 
     for row_i in 0..body_rows {
         let li = scroll + row_i
@@ -342,7 +385,7 @@ priv fn draw_syntax_preview(mut g: terminal.Grid, x: u64, y0: u64, w: u64, h: u6
                 col = terminal.put_str_range(mut g, col, row_y, sat_sub(end_col, col), safe_line, byte_pos, sp.start, plain_st)
             }
             if sp.end > sp.start && sp.end <= safe_line.len() && col < end_col {
-                col = terminal.put_str_range(mut g, col, row_y, sat_sub(end_col, col), safe_line, sp.start, sp.end, tone_style(sp.tone))
+                col = terminal.put_str_range(mut g, col, row_y, sat_sub(end_col, col), safe_line, sp.start, sp.end, tone_style(c, sp.tone))
             }
             byte_pos = sp.end
         }
@@ -353,14 +396,14 @@ priv fn draw_syntax_preview(mut g: terminal.Grid, x: u64, y0: u64, w: u64, h: u6
 }
 
 /// Draws the top-bar breadcrumb and returns the absolute ending column.
-priv fn draw_breadcrumb(mut g: terminal.Grid, x0: u64, max_w: u64, cwd: str, home: str) -> u64 {
+priv fn draw_breadcrumb(mut g: terminal.Grid, c: Palette, x0: u64, max_w: u64, cwd: str, home: str) -> u64 {
     if max_w == 0 { return x0 }
-    let short = terminal.sanitize(shorten_home(cwd, home))
+    let short = shown(shorten_home(cwd, home))
     let end_x = x0 + max_w
     let par = parent_of(short)
     let leaf = base_name_of(short)
-    let dim_st = terminal.style_fg_bg(c_ash(), c_bar_bg())
-    let leaf_st = terminal.style_full(c_washi(), c_bar_bg(), terminal.ATTR_BOLD)
+    let dim_st = terminal.style_fg_bg(c.ash, c.bar_bg)
+    let leaf_st = terminal.style_full(c.washi, c.bar_bg, terminal.ATTR_BOLD)
 
     if short == "~" || short == "/" || par == short {
         return terminal.put_str_clipped(mut g, x0, 0, max_w, short, leaf_st)
@@ -374,17 +417,17 @@ priv fn draw_breadcrumb(mut g: terminal.Grid, x0: u64, max_w: u64, cwd: str, hom
     }
 }
 
-priv fn draw_fuzzy_overlay(mut g: terminal.Grid, b: Browser, cols: u64, rows: u64) {
+priv fn draw_fuzzy_overlay(mut g: terminal.Grid, c: Palette, b: Browser, cols: u64, rows: u64) {
     let bot_y = sat_sub(rows, 1)
     // Compact bottom-bar fallback when terminal is too small for a centered modal.
     if cols < 30 || rows < 9 {
         let area = ui.tokens.Area { x: 0, y: bot_y.to_u16(), w: cols.to_u16(), h: 1 }
-        let st = terminal.style_fg_bg(c_washi(), c_popup_bg())
+        let st = terminal.style_fg_bg(c.washi, c.popup_bg)
         terminal.clear_rect(mut g, area, st)
         let top_hit = if !b.jump_matches.is_empty() && b.jump_sel < b.jump_matches.len() {
-            " -> ${terminal.sanitize(b.jump_all[b.jump_matches[b.jump_sel].index])}"
+            " -> ${shown(b.jump_all[b.jump_matches[b.jump_sel].index])}"
         } else { "" }
-        let line = "jump:${terminal.sanitize(b.jump_query)}$top_hit"
+        let line = "jump:${shown(b.jump_query)}$top_hit"
         let end_c = terminal.put_str_clipped(mut g, 0, bot_y, cols, line, st)
         terminal.set_cursor(mut g, std.num.min(end_c, sat_sub(cols, 1)), bot_y, true)
         return
@@ -393,52 +436,52 @@ priv fn draw_fuzzy_overlay(mut g: terminal.Grid, b: Browser, cols: u64, rows: u6
     let bh = std.num.min(18u64, sat_sub(rows, 4))
     let bx = sat_sub(cols, bw) / 2
     let by = sat_sub(rows, bh) / 2
-    let bg = c_popup_bg()
+    let bg = c.popup_bg
     let area = ui.tokens.Area { x: bx.to_u16(), y: by.to_u16(), w: bw.to_u16(), h: bh.to_u16() }
-    terminal.clear_rect(mut g, area, terminal.style_fg_bg(c_washi(), bg))
-    terminal.draw_box(mut g, area, terminal.Border.Rounded, terminal.style_fg_bg(c_vermilion(), bg))
+    terminal.clear_rect(mut g, area, terminal.style_fg_bg(c.washi, bg))
+    terminal.draw_box(mut g, area, terminal.Border.Rounded, terminal.style_fg_bg(c.vermilion, bg))
 
     let title = jump_title(b.jump_matches.len(), b.jump_all.len(), b.jump_capped)
-    let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), title, terminal.style_full(c_washi(), bg, terminal.ATTR_BOLD))
+    let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), title, terminal.style_full(c.washi, bg, terminal.ATTR_BOLD))
 
     let py = by + 1
-    let prompt_st = terminal.style_full(c_vermilion(), bg, terminal.ATTR_BOLD)
-    let q_st = terminal.style_fg_bg(c_washi(), bg)
+    let prompt_st = terminal.style_full(c.vermilion, bg, terminal.ATTR_BOLD)
+    let q_st = terminal.style_fg_bg(c.washi, bg)
     let _ = terminal.put_str_clipped(mut g, bx + 2, py, 2, "▸ ", prompt_st)
-    let safe_q = terminal.sanitize(b.jump_query)
+    let safe_q = shown(b.jump_query)
     let q_end = terminal.put_str_clipped(mut g, bx + 4, py, sat_sub(bw, 6), safe_q, q_st)
     terminal.set_cursor(mut g, std.num.min(q_end, bx + sat_sub(bw, 2)), py, true)
 
-    terminal.hline(mut g, bx + 1, by + 2, sat_sub(bw, 2), terminal.Border.Single, terminal.style_fg_bg(c_border(), bg))
+    terminal.hline(mut g, bx + 1, by + 2, sat_sub(bw, 2), terminal.Border.Single, terminal.style_fg_bg(c.border, bg))
 
     let list_h = sat_sub(bh, 4)
     let scroll = if b.jump_sel >= list_h { b.jump_sel - list_h + 1 } else { 0 }
     let cnt = std.num.min(list_h, sat_sub(b.jump_matches.len(), scroll))
     for i in 0..cnt {
         let mi = scroll + i
-        let path = terminal.sanitize(b.jump_all[b.jump_matches[mi].index])
+        let path = shown(b.jump_all[b.jump_matches[mi].index])
         let ry = by + 3 + i
         let is_sel = mi == b.jump_sel
-        let rbg = if is_sel { c_sel_bg() } else { bg }
+        let rbg = if is_sel { c.sel_bg } else { bg }
         let rst = if is_sel {
-            terminal.style_full(c_washi(), rbg, terminal.ATTR_BOLD)
+            terminal.style_full(c.washi, rbg, terminal.ATTR_BOLD)
         } else {
-            terminal.style_fg_bg(c_ash(), rbg)
+            terminal.style_fg_bg(c.ash, rbg)
         }
         let r_area = ui.tokens.Area { x: (bx + 1).to_u16(), y: ry.to_u16(), w: sat_sub(bw, 2).to_u16(), h: 1 }
         terminal.clear_rect(mut g, r_area, rst)
         if is_sel {
-            let _ = terminal.put_str_clipped(mut g, bx + 2, ry, 1, "▸", terminal.style_full(c_vermilion(), rbg, terminal.ATTR_BOLD))
+            let _ = terminal.put_str_clipped(mut g, bx + 2, ry, 1, "▸", terminal.style_full(c.vermilion, rbg, terminal.ATTR_BOLD))
         }
         let _ = terminal.put_str_clipped(mut g, bx + 4, ry, sat_sub(bw, 6), path, rst)
     }
 }
 
-priv fn draw_goto_popup(mut g: terminal.Grid, cols: u64, rows: u64) {
+priv fn draw_goto_popup(mut g: terminal.Grid, c: Palette, cols: u64, rows: u64) {
     let bot_y = sat_sub(rows, 1)
     if cols < 26 || rows < 11 {
         let area = ui.tokens.Area { x: 0, y: bot_y.to_u16(), w: cols.to_u16(), h: 1 }
-        let st = terminal.style_fg_bg(c_washi(), c_popup_bg())
+        let st = terminal.style_fg_bg(c.washi, c.popup_bg)
         terminal.clear_rect(mut g, area, st)
         let _ = terminal.put_str_clipped(mut g, 0, bot_y, cols, "g: g:top h:~ c:cfg d:dl t:/tmp /:/", st)
         return
@@ -447,11 +490,11 @@ priv fn draw_goto_popup(mut g: terminal.Grid, cols: u64, rows: u64) {
     let bh: u64 = 8
     let bx: u64 = 2
     let by = sat_sub(rows, bh + 2)
-    let bg = c_popup_bg()
+    let bg = c.popup_bg
     let area = ui.tokens.Area { x: bx.to_u16(), y: by.to_u16(), w: bw.to_u16(), h: bh.to_u16() }
-    terminal.clear_rect(mut g, area, terminal.style_fg_bg(c_washi(), bg))
-    terminal.draw_box(mut g, area, terminal.Border.Rounded, terminal.style_fg_bg(c_vermilion(), bg))
-    let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), " goto (g...) ", terminal.style_full(c_washi(), bg, terminal.ATTR_BOLD))
+    terminal.clear_rect(mut g, area, terminal.style_fg_bg(c.washi, bg))
+    terminal.draw_box(mut g, area, terminal.Border.Rounded, terminal.style_fg_bg(c.vermilion, bg))
+    let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), " goto (g...) ", terminal.style_full(c.washi, bg, terminal.ATTR_BOLD))
     let rows_txt: [str; 6] = [
         "g  top of list",
         "h  ~ (home)",
@@ -461,15 +504,15 @@ priv fn draw_goto_popup(mut g: terminal.Grid, cols: u64, rows: u64) {
         "/  /",
     ]
     for i in 0..6u64 {
-        let _ = terminal.put_str_clipped(mut g, bx + 2, by + 1 + i, sat_sub(bw, 4), rows_txt[i], terminal.style_fg_bg(c_washi(), bg))
+        let _ = terminal.put_str_clipped(mut g, bx + 2, by + 1 + i, sat_sub(bw, 4), rows_txt[i], terminal.style_fg_bg(c.washi, bg))
     }
 }
 
-priv fn draw_help_overlay(mut g: terminal.Grid, cols: u64, rows: u64) {
+priv fn draw_help_overlay(mut g: terminal.Grid, c: Palette, cols: u64, rows: u64) {
     let bot_y = sat_sub(rows, 1)
     if cols < 30 || rows < 10 {
         let area = ui.tokens.Area { x: 0, y: bot_y.to_u16(), w: cols.to_u16(), h: 1 }
-        let st = terminal.style_fg_bg(c_washi(), c_popup_bg())
+        let st = terminal.style_fg_bg(c.washi, c.popup_bg)
         terminal.clear_rect(mut g, area, st)
         let _ = terminal.put_str_clipped(mut g, 0, bot_y, cols, "hjkl / f:jump g:goto q:quit (? close)", st)
         return
@@ -478,13 +521,13 @@ priv fn draw_help_overlay(mut g: terminal.Grid, cols: u64, rows: u64) {
     let bh = std.num.min(20u64, sat_sub(rows, 4))
     let bx = sat_sub(cols, bw) / 2
     let by = sat_sub(rows, bh) / 2
-    let bg = c_popup_bg()
-    let box_st = terminal.style_fg_bg(c_washi(), bg)
-    let title_st = terminal.style_full(c_vermilion(), bg, terminal.ATTR_BOLD)
+    let bg = c.popup_bg
+    let box_st = terminal.style_fg_bg(c.washi, bg)
+    let title_st = terminal.style_full(c.vermilion, bg, terminal.ATTR_BOLD)
     let area = ui.tokens.Area { x: bx.to_u16(), y: by.to_u16(), w: bw.to_u16(), h: bh.to_u16() }
     terminal.clear_rect(mut g, area, box_st)
     terminal.draw_box(mut g, area, terminal.Border.Rounded, title_st)
-    let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), " eda 枝  keys ", terminal.style_full(c_washi(), bg, terminal.ATTR_BOLD))
+    let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), " eda 枝  keys ", terminal.style_full(c.washi, bg, terminal.ATTR_BOLD))
 
     let lines: [str; 17] = [
         "j/k, Up/Down     move · G bottom · Ctrl-d/u half-page",
@@ -503,7 +546,7 @@ priv fn draw_help_overlay(mut g: terminal.Grid, cols: u64, rows: u64) {
         "a / R / D        create (dir/) / rename / confirm trash",
         "~ / -            home / previous directory",
         "?                toggle this help",
-        "q / Esc          quit (writes --cwd-file if set)",
+        "q / Esc          quit · Esc also stops a copy",
     ]
     let max_i = std.num.min(lines.len(), sat_sub(bh, 2))
     for i in 0..max_i {
@@ -516,7 +559,8 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let rows = u.rows.to_u64()
     let lay = compute_layout(cols, rows)
 
-    let normal = terminal.style_fg(c_washi())
+    let c = if b.light { light_palette() } else { dark_palette() }
+    let normal = terminal.style_fg(c.washi)
     let full = ui.tokens.Area { x: 0, y: 0, w: u.cols, h: u.rows }
     terminal.clear_rect(mut u.grid, full, normal)
 
@@ -524,7 +568,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     if cols < 12 || rows < 4 {
         terminal.hide_cursor(mut u.grid)
         if cols > 0 && rows > 0 {
-            let _ = terminal.put_str_clipped(mut u.grid, 0, 0, cols, "eda: enlarge", terminal.style_fg(c_vermilion()))
+            let _ = terminal.put_str_clipped(mut u.grid, 0, 0, cols, "eda: enlarge", terminal.style_fg(c.vermilion))
         }
         return lay
     }
@@ -532,10 +576,10 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let pad: u64 = if lay.framed { 1 } else { 0 }
     b.ensure_visible(lay.list_h)
 
-    let bar_st = terminal.style_fg_bg(c_washi(), c_bar_bg())
-    let bar_dim = terminal.style_fg_bg(c_ash(), c_bar_bg())
-    let bar_vermilion = terminal.style_full(c_vermilion(), c_bar_bg(), terminal.ATTR_BOLD)
-    let bar_teal = terminal.style_full(c_teal(), c_bar_bg(), terminal.ATTR_BOLD)
+    let bar_st = terminal.style_fg_bg(c.washi, c.bar_bg)
+    let bar_dim = terminal.style_fg_bg(c.ash, c.bar_bg)
+    let bar_vermilion = terminal.style_full(c.vermilion, c.bar_bg, terminal.ATTR_BOLD)
+    let bar_teal = terminal.style_full(c.teal, c.bar_bg, terminal.ATTR_BOLD)
 
     let tab = b.tabs[b.active_tab]
     // Until the selected item's preview arrives, `tab.preview` still belongs to another item.
@@ -549,7 +593,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let right_bits = ""
     if b.tabs.len() > 1 {
         for ti in 0..b.tabs.len() {
-            let label = terminal.sanitize(base_name_of(b.tabs[ti].cwd))
+            let label = shown(base_name_of(b.tabs[ti].cwd))
             if ti == b.active_tab { right_bits.push(" [${ti + 1}:$label]") }
             else { right_bits.push(" ${ti + 1}:$label") }
         }
@@ -558,7 +602,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     right_bits.push(" [${b.sort.label()}]")
     if b.show_hidden { right_bits.push(" [dot]") }
     if b.read_only { right_bits.push(" [ro]") }
-    if !tab.filter.is_empty() { right_bits.push(" /${terminal.sanitize(tab.filter)}") }
+    if !tab.filter.is_empty() { right_bits.push(" /${shown(tab.filter)}") }
     let rw_raw = std.text.str_width(right_bits)
     let max_rw = sat_sub(cols, 12)
     let rw = std.num.min(rw_raw, max_rw)
@@ -566,15 +610,15 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let _ = terminal.put_str_clipped(mut u.grid, 1, 0, 2, "枝", bar_vermilion)
     let right_start = sat_sub(cols, rw + 1)
     let left_budget = sat_sub(right_start, 5)
-    let bc_end = draw_breadcrumb(mut u.grid, 4, left_budget, tab.cwd, b.home)
+    let bc_end = draw_breadcrumb(mut u.grid, c, 4, left_budget, tab.cwd, b.home)
 
     if tab.git.in_repo && bc_end + 4 < right_start {
         let gtxt = if !tab.git.status_ok {
-            "  ${terminal.sanitize(tab.git.branch)} ?"
+            "  ${shown(tab.git.branch)} ?"
         } else if tab.git.dirty_count > 0 {
-            "  ${terminal.sanitize(tab.git.branch)} *${tab.git.dirty_count}"
+            "  ${shown(tab.git.branch)} *${tab.git.dirty_count}"
         } else {
-            "  ${terminal.sanitize(tab.git.branch)}"
+            "  ${shown(tab.git.branch)}"
         }
         let gavail = sat_sub(right_start, bc_end + 1)
         let _ = terminal.put_str_clipped(mut u.grid, bc_end, 0, gavail, gtxt, bar_teal)
@@ -588,8 +632,8 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let frame_y: u64 = 1
     let frame_h: u64 = sat_sub(rows, 2)
     if lay.framed {
-        if lay.left_w > 0 { draw_pane_frame(mut u.grid, lay.left_x, frame_y, lay.left_w, frame_h, "parent", false) }
-        draw_pane_frame(mut u.grid, lay.mid_x, frame_y, lay.mid_w, frame_h, "files", b.mode is InputMode.Normal)
+        if lay.left_w > 0 { draw_pane_frame(mut u.grid, c, lay.left_x, frame_y, lay.left_w, frame_h, "parent", false) }
+        draw_pane_frame(mut u.grid, c, lay.mid_x, frame_y, lay.mid_w, frame_h, "files", b.mode is InputMode.Normal)
         if lay.right_w > 0 {
             let ptitle = match preview_kind {
                 PreviewKind.Markdown => "markdown",
@@ -597,7 +641,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
                 PreviewKind.Binary => "binary",
                 _ => "preview",
             }
-            draw_pane_frame(mut u.grid, lay.right_x, frame_y, lay.right_w, frame_h, ptitle, false)
+            draw_pane_frame(mut u.grid, c, lay.right_x, frame_y, lay.right_w, frame_h, ptitle, false)
         }
     }
 
@@ -610,7 +654,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         for i in 0..pcount {
             let idx = pscroll + i
             let it = tab.parent_items.item(idx)
-            draw_item_row(mut u.grid, lx, lay.list_y + i, lw, it, idx == tab.parent_idx, false, "", "")
+            draw_item_row(mut u.grid, c, lx, lay.list_y + i, lw, it, idx == tab.parent_idx, false, "", "")
         }
     }
 
@@ -619,7 +663,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     let mw = sat_sub(lay.mid_w, pad * 2)
     if tab.visible.is_empty() {
         let empty_msg = if !tab.filter.is_empty() { "(no filter matches)" } else { "(empty directory)" }
-        let _ = terminal.put_str_clipped(mut u.grid, mx + 1, lay.list_y, sat_sub(mw, 1), empty_msg, terminal.style_fg(c_dim()))
+        let _ = terminal.put_str_clipped(mut u.grid, mx + 1, lay.list_y, sat_sub(mw, 1), empty_msg, terminal.style_fg(c.dim))
     } else {
         let mcount = std.num.min(lay.list_h, sat_sub(tab.visible.len(), tab.scroll))
         for i in 0..mcount {
@@ -639,7 +683,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
             let meta = if !sz.is_empty() && !rel_t.is_empty() { "$sz $rel_t" }
                 else if !sz.is_empty() { sz }
                 else { rel_t }
-            draw_item_row(mut u.grid, mx, lay.list_y + i, mw, it, vis_idx == tab.selected, mk, gbadge, meta)
+            draw_item_row(mut u.grid, c, mx, lay.list_y + i, mw, it, vis_idx == tab.selected, mk, gbadge, meta)
         }
     }
 
@@ -650,16 +694,16 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         match preview_kind {
             PreviewKind.Empty => {
                 let msg = if loading { "loading…" } else if tab.preview.summary.is_empty() { "(nothing selected)" } else { tab.preview.summary }
-                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, msg, terminal.style_fg(c_dim()))
+                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, msg, terminal.style_fg(c.dim))
             },
             PreviewKind.Binary => {
-                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, tab.preview.summary, terminal.style_fg(c_ash()))
+                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, tab.preview.summary, terminal.style_fg(c.ash))
             },
             PreviewKind.Error => {
-                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, terminal.sanitize(tab.preview.summary), terminal.style_fg(c_vermilion()))
+                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, shown(tab.preview.summary), terminal.style_fg(c.vermilion))
             },
             PreviewKind.Dir => {
-                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, tab.preview.summary, terminal.style_fg(c_teal()))
+                let _ = terminal.put_str_clipped(mut u.grid, rx, lay.list_y, rw_in, tab.preview.summary, terminal.style_fg(c.teal))
                 if lay.list_h > 1 {
                     let avail = lay.list_h - 1
                     let total = tab.preview.dir_items.len()
@@ -668,15 +712,15 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
                     for i in 0..cnt {
                         let it = tab.preview.dir_items.item(sc + i)
                         let sz = if it.is_dir { "" } else { human_size(it.size) }
-                        draw_item_row(mut u.grid, rx, lay.list_y + 1 + i, rw_in, it, false, false, "", sz)
+                        draw_item_row(mut u.grid, c, rx, lay.list_y + 1 + i, rw_in, it, false, false, "", sz)
                     }
                 }
             },
             PreviewKind.Markdown => {
-                draw_markdown_preview(mut u.grid, rx, lay.list_y, rw_in, lay.list_h, tab.preview, tab.preview_scroll)
+                draw_markdown_preview(mut u.grid, c, rx, lay.list_y, rw_in, lay.list_h, tab.preview, tab.preview_scroll)
             },
             PreviewKind.Text => {
-                draw_syntax_preview(mut u.grid, rx, lay.list_y, rw_in, lay.list_h, tab.preview, tab.preview_scroll)
+                draw_syntax_preview(mut u.grid, c, rx, lay.list_y, rw_in, lay.list_h, tab.preview, tab.preview_scroll)
             },
         }
     }
@@ -689,17 +733,17 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
 
     match b.mode {
         InputMode.Filter => {
-            let fprompt = "/${terminal.sanitize(tab.filter)}"
+            let fprompt = "/${shown(tab.filter)}"
             let end_c = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, fprompt, bar_teal)
             terminal.set_cursor(mut u.grid, std.num.min(end_c, sat_sub(cols, 1)), bot_y, true)
         },
         InputMode.PromptCreate => {
-            let ptxt = "create (end with / for dir): ${terminal.sanitize(b.prompt_buf)}"
+            let ptxt = "create (end with / for dir): ${shown(b.prompt_buf)}"
             let end_c = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, ptxt, bar_vermilion)
             terminal.set_cursor(mut u.grid, std.num.min(end_c, sat_sub(cols, 1)), bot_y, true)
         },
         InputMode.PromptRename => {
-            let ptxt = "rename to: ${terminal.sanitize(b.prompt_buf)}"
+            let ptxt = "rename to: ${shown(b.prompt_buf)}"
             let end_c = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, ptxt, bar_vermilion)
             terminal.set_cursor(mut u.grid, std.num.min(end_c, sat_sub(cols, 1)), bot_y, true)
         },
@@ -711,6 +755,11 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
             terminal.hide_cursor(mut u.grid)
             let verb = if b.reg_cut { "Move" } else { "Copy" }
             let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "$verb ${b.reg_paths.len()} item(s) here? [y/N]", bar_vermilion)
+        },
+        InputMode.ConfirmQuit => {
+            terminal.hide_cursor(mut u.grid)
+            let doing = match b.running { .Some(run) => run.label(), .None => "" }
+            let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "$doing, then quit  y:stop and quit now  n:stay", bar_vermilion)
         },
         InputMode.MarkSet => {
             terminal.hide_cursor(mut u.grid)
@@ -731,12 +780,12 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         _ => {
             terminal.hide_cursor(mut u.grid)
             let left_status = if !b.status_msg.is_empty() {
-                terminal.sanitize(b.status_msg)
+                shown(b.status_msg)
             } else if b.current_item() is .Some(it) {
                 let fk = if it.is_symlink { std.sys.FileKind.Symlink } else if it.is_dir { std.sys.FileKind.Dir } else { std.sys.FileKind.File }
                 let perms = format_mode(fk, it.mode)
                 let base = "$perms  ${human_size(it.size)}"
-                if !it.link_target.is_empty() { "$base  ↳ ${terminal.sanitize(it.link_target)}" } else { base }
+                if !it.link_target.is_empty() { "$base  ↳ ${shown(it.link_target)}" } else { base }
             } else {
                 ""
             }
@@ -745,7 +794,8 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
                 else if b.reg_cut { "cut:${b.reg_paths.len()}  " }
                 else { "copy:${b.reg_paths.len()}  " }
             let mk_txt = if b.mark_order.is_empty() { "" } else { "${b.mark_order.len()} marked  " }
-            let right_status = "$reg_txt$mk_txt$pos  f:jump ?:help"
+            let hint = match b.running { .Some(run) => if run.stop { run.label() } else { "${run.label()}  Esc:stop" }, .None => "f:jump ?:help" }
+            let right_status = "$reg_txt$mk_txt$pos  $hint"
             let rlen = std.num.min(std.text.str_width(right_status), sat_sub(cols, 4))
             let llen = sat_sub(cols, rlen + 3)
             let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, llen, left_status, bar_dim)
@@ -756,9 +806,9 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
     }
 
     match b.mode {
-        InputMode.FuzzyJump => draw_fuzzy_overlay(mut u.grid, b, cols, rows),
-        InputMode.GotoChord => draw_goto_popup(mut u.grid, cols, rows),
-        InputMode.Help => draw_help_overlay(mut u.grid, cols, rows),
+        InputMode.FuzzyJump => draw_fuzzy_overlay(mut u.grid, c, b, cols, rows),
+        InputMode.GotoChord => draw_goto_popup(mut u.grid, c, cols, rows),
+        InputMode.Help => draw_help_overlay(mut u.grid, c, cols, rows),
         _ => (),
     }
 

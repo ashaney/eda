@@ -14,6 +14,7 @@ pub enum InputMode {
     PromptRename,
     ConfirmTrash,
     ConfirmPaste,
+    ConfirmQuit,
     Help,
 }
 
@@ -49,6 +50,19 @@ pub fn default_options() -> Options {
         init_shell: "",
         help: false,
     }
+}
+
+/// What the status bar shows about the job on the worker thread.
+@derive(Copy)
+pub struct RunningJob {
+    pub kind: JobKind
+    pub items: u64
+    /// The item being copied, from 1, and how many of its bytes are done.
+    pub item: u64
+    pub done: u64
+    pub total: u64
+    /// Set by `Esc`. The event loop passes it on to the worker.
+    pub stop: bool
 }
 
 pub struct Tab {
@@ -100,7 +114,14 @@ pub struct Browser {
     pub now_ns: i64
     pub done: bool
     pub cancelled: bool
+    /// Whether the terminal said its background is light.
+    pub light: bool
     pub rev: u64
+    /// Paste or trash the event loop should hand to the worker.
+    pub job_want: Option<Job>
+    pub running: Option<RunningJob>
+    /// Result of the last job, kept until no prompt is open so it cannot change what a prompt is about.
+    pub job_result: Option<BatchResult>
     /// Folder whose git status the event loop should load next, or "".
     pub git_want: str
     /// Path of the preview being loaded, or "".
@@ -134,7 +155,7 @@ pub struct HostEnv {
     pub xdg_state: str
 }
 
-pub fn Browser.open(opts: Options, env: HostEnv, now_ns: i64) -> Result<Browser, str> needs { std.sys.Fs } {
+pub fn Browser.open(opts: Options, env: HostEnv, now_ns: i64) -> Result<Browser, str> needs { std.sys.Fs, RawFs } {
     let resolved = validate_directory(opts.start_dir)?
     let cfg_dir = if !env.xdg_config.is_empty() && env.xdg_config.starts_with("/") {
         std.path.normalize(env.xdg_config)
@@ -185,7 +206,11 @@ pub fn Browser.open(opts: Options, env: HostEnv, now_ns: i64) -> Result<Browser,
         now_ns,
         done: false,
         cancelled: false,
+        light: false,
         rev: 1,
+        job_want: .None,
+        running: .None,
+        job_result: .None,
         git_want: "",
         preview_pending: "",
         preview_stamp: 0,
@@ -271,7 +296,7 @@ priv fn Browser.replace_path_in_state(mut b: Browser, old_p: str, new_p: str) {
 }
 
 /// Lists the folder above the active tab's for the left pane.
-priv fn Browser.load_parent(mut b: Browser) needs { std.sys.Fs } {
+priv fn Browser.load_parent(mut b: Browser) needs { std.sys.Fs, RawFs } {
     let idx = b.active_tab
     let dir = b.tabs[idx].cwd.clone()
     b.tabs[idx].parent_idx = 0
@@ -288,7 +313,7 @@ priv fn Browser.load_parent(mut b: Browser) needs { std.sys.Fs } {
 }
 
 /// Reloads the active tab. Returns `true` on success, `false` if directory read failed.
-pub fn Browser.reload(mut b: Browser, prefer_name: str) -> bool needs { std.sys.Fs } {
+pub fn Browser.reload(mut b: Browser, prefer_name: str) -> bool needs { std.sys.Fs, RawFs } {
     let idx = b.active_tab
     let dir = b.tabs[idx].cwd.clone()
     let (entries, err) = list_directory(dir, b.show_hidden, b.sort)
@@ -328,7 +353,7 @@ pub fn Browser.watched_paths(b: Browser, polling: bool) -> Vec<str> {
 
 /// Re-reads the active tab's folder, keeping the cursor, scroll and filter. The preview stays too
 /// when the selected item did not change, so reading it is not interrupted.
-priv fn Browser.reload_in_place(mut b: Browser) needs { std.sys.Fs } {
+priv fn Browser.reload_in_place(mut b: Browser) needs { std.sys.Fs, RawFs } {
     let idx = b.active_tab
     let before = b.current_item()
     let row = b.tabs[idx].selected
@@ -354,7 +379,7 @@ priv fn Browser.reload_in_place(mut b: Browser) needs { std.sys.Fs } {
 }
 
 /// Applies changes that other programs made to `dirs`, which come from `watched_paths`.
-pub fn Browser.refresh_changed(mut b: Browser, dirs: Vec<str>) needs { std.sys.Fs } {
+pub fn Browser.refresh_changed(mut b: Browser, dirs: Vec<str>) needs { std.sys.Fs, RawFs } {
     let idx = b.active_tab
     for i in 0..b.tabs.len() {
         if i != idx && (dirs.contains(b.tabs[i].cwd) || dirs.contains(parent_of(b.tabs[i].cwd))) { b.tabs[i].dirty = true }
@@ -362,9 +387,9 @@ pub fn Browser.refresh_changed(mut b: Browser, dirs: Vec<str>) needs { std.sys.F
     let cwd = b.tabs[idx].cwd.clone()
     let file_changed = !(b.tabs[idx].preview.kind is PreviewKind.Dir) && dirs.contains(b.tabs[idx].preview.path)
     if dirs.contains(cwd) || file_changed {
-        if (try std.sys.Fs.exists(cwd)) is .Ok(false) {
+        if (try std.sys.Fs.exists_os(os_path(cwd))) is .Ok(false) {
             let up = parent_of(cwd)
-            while up != "/" && (try std.sys.Fs.exists(up)) is .Ok(false) { up = parent_of(up) }
+            while up != "/" && (try std.sys.Fs.exists_os(os_path(up))) is .Ok(false) { up = parent_of(up) }
             b.tabs[idx].dirty = true
             b.enter_dir(up, "")
             b.status_msg = "${base_name_of(cwd)} was moved or deleted"
@@ -454,7 +479,7 @@ pub fn Browser.show_preview(mut b: Browser, stamp: u64, move p: Preview) {
 }
 
 /// Loads the selected item's preview right away, for when no worker thread is available.
-pub fn Browser.refresh_preview(mut b: Browser) needs { std.sys.Fs } {
+pub fn Browser.refresh_preview(mut b: Browser) needs { std.sys.Fs, RawFs } {
     if b.next_preview() is .Some(job) {
         b.show_preview(job.stamp, load_preview(job.item, job.show_hidden, job.sort, job.width))
     }
@@ -495,7 +520,21 @@ pub fn Browser.move_by(mut b: Browser, delta: i64, viewport: u64) {
     }
 }
 
-pub fn Browser.hydrate_rows(mut b: Browser, rows: u64) needs { std.sys.Fs } {
+priv fn Browser.scroll_preview(mut b: Browser, delta: i64, rows: u64) {
+    let idx = b.active_tab
+    let total = match b.tabs[idx].preview.kind {
+        PreviewKind.Dir => b.tabs[idx].preview.dir_items.len(),
+        _ => b.tabs[idx].preview.lines.len(),
+    }
+    let last = if total > rows { (total - rows).to_i64() } else { 0 }
+    let to = std.num.max(0i64, std.num.min(b.tabs[idx].preview_scroll.to_i64() + delta, last)).to_u64()
+    if to != b.tabs[idx].preview_scroll {
+        b.tabs[idx].preview_scroll = to
+        b.rev += 1
+    }
+}
+
+pub fn Browser.hydrate_rows(mut b: Browser, rows: u64) needs { std.sys.Fs, RawFs } {
     let idx = b.active_tab
     for i in 0..rows {
         let v = b.tabs[idx].scroll + i
@@ -511,7 +550,7 @@ pub fn Browser.hydrate_rows(mut b: Browser, rows: u64) needs { std.sys.Fs } {
 }
 
 /// Shows `target` from listings already on screen. Returns false when it has to be read.
-priv fn Browser.enter_cached(mut b: Browser, target: str, prefer_name: str) -> bool needs { std.sys.Fs } {
+priv fn Browser.enter_cached(mut b: Browser, target: str, prefer_name: str) -> bool needs { std.sys.Fs, RawFs } {
     let idx = b.active_tab
     if b.tabs[idx].dirty { return false }
     remember_cursor(mut b)
@@ -547,7 +586,7 @@ priv fn Browser.enter_cached(mut b: Browser, target: str, prefer_name: str) -> b
     true
 }
 
-pub fn Browser.enter_dir(mut b: Browser, next_dir: str, prefer_name: str) needs { std.sys.Fs } {
+pub fn Browser.enter_dir(mut b: Browser, next_dir: str, prefer_name: str) needs { std.sys.Fs, RawFs } {
     if b.enter_cached(next_dir, prefer_name) { return }
     let target = match validate_directory(next_dir) {
         .Ok(r) => r,
@@ -575,7 +614,7 @@ pub fn Browser.enter_dir(mut b: Browser, next_dir: str, prefer_name: str) needs 
     let _ = b.reload(prefer_name)
 }
 
-pub fn Browser.go_up(mut b: Browser) needs { std.sys.Fs } {
+pub fn Browser.go_up(mut b: Browser) needs { std.sys.Fs, RawFs } {
     let cur = b.tabs[b.active_tab].cwd.clone()
     if cur == "/" { return }
     b.enter_dir(parent_of(cur), base_name_of(cur))
@@ -611,10 +650,10 @@ pub fn Browser.trash_prompt(b: Browser) -> str {
     let targets = b.chosen_paths()
     let cwd = b.tabs[b.active_tab].cwd.clone()
     if targets.len() == 1 {
-        let name = terminal.sanitize(base_name_of(targets[0]))
+        let name = shown(base_name_of(targets[0]))
         let par = parent_of(targets[0])
         if par == cwd { return "Move '$name' to Trash? [y/N]" }
-        return "Move '$name' (in '${terminal.sanitize(base_name_of(par))}', not this folder) to Trash? [y/N]"
+        return "Move '$name' (in '${shown(base_name_of(par))}', not this folder) to Trash? [y/N]"
     }
     let away: u64 = 0
     for t in targets {
@@ -677,7 +716,7 @@ priv fn single_line_paste(raw: str) -> str {
     out
 }
 
-priv fn Browser.new_tab(mut b: Browser) needs { std.sys.Fs } {
+priv fn Browser.new_tab(mut b: Browser) needs { std.sys.Fs, RawFs } {
     if b.tabs.len() >= 9 {
         b.status_msg = "maximum 9 tabs"
         b.rev += 1
@@ -710,7 +749,7 @@ priv fn Browser.close_tab(mut b: Browser) {
     b.rev += 1
 }
 
-priv fn Browser.switch_tab(mut b: Browser, target: u64) needs { std.sys.Fs } {
+priv fn Browser.switch_tab(mut b: Browser, target: u64) needs { std.sys.Fs, RawFs } {
     if target < b.tabs.len() && target != b.active_tab {
         b.active_tab = target
         if b.tabs[target].dirty {
@@ -721,7 +760,7 @@ priv fn Browser.switch_tab(mut b: Browser, target: u64) needs { std.sys.Fs } {
     }
 }
 
-priv fn Browser.goto_shortcut(mut b: Browser, key: u32, viewport: u64) needs { std.sys.Fs } {
+priv fn Browser.goto_shortcut(mut b: Browser, key: u32, viewport: u64) needs { std.sys.Fs, RawFs } {
     b.mode = InputMode.Normal
     b.rev += 1
     if key == 'g' {
@@ -738,16 +777,91 @@ priv fn Browser.goto_shortcut(mut b: Browser, key: u32, viewport: u64) needs { s
     b.enter_dir(target, "")
 }
 
-priv fn format_batch_status(verb: str, res: BatchResult) -> str {
+priv fn format_batch_status(kind: JobKind, res: BatchResult) -> str {
+    let verb = match kind {
+        JobKind.Copy => "copied",
+        JobKind.Move => "moved",
+        JobKind.Trash => "trashed",
+    }
     let ok = res.succeeded.len()
     let bad = res.failed.len()
     if bad == 0 {
         "$verb $ok item(s)"
+    } else if res.last_err == "stopped" {
+        "stopped ($verb $ok of ${ok + bad} item(s))"
     } else if ok == 0 {
         res.last_err.clone()
     } else {
         "$verb $ok/${ok + bad} item(s) ($bad failed: ${res.last_err})"
     }
+}
+
+priv fn Browser.yank_text(mut b: Browser, move text: str) {
+    if has_raw(text) { b.status_msg = "cannot copy: the name is not valid text (UTF-8)" }
+    else if !text.is_empty() { b.pending_yank = .Some(text) }
+}
+
+/// Runs a job right away when it only renames, and otherwise asks the event loop to run it.
+priv fn Browser.start_job(mut b: Browser, move job: Job) needs { std.sys.Fs, RawFs } {
+    b.rev += 1
+    if job.is_quick() {
+        b.finish_job(job.kind, job.run(CopyProgress.new()))
+        return
+    }
+    if b.running is .Some(_) {
+        b.status_msg = "wait for the current job to finish, or stop it with Esc"
+        return
+    }
+    b.running = .Some(RunningJob { kind: job.kind, items: job.paths.len(), item: 0, done: 0, total: 0, stop: false })
+    b.job_want = .Some(job)
+}
+
+priv fn Browser.finish_job(mut b: Browser, kind: JobKind, res: BatchResult) needs { std.sys.Fs, RawFs } {
+    if !(kind is JobKind.Copy) { b.remove_paths_from_state(res.succeeded, true) }
+    b.mark_other_tabs_dirty()
+    b.reload_in_place()
+    b.status_msg = format_batch_status(kind, res)
+}
+
+/// Applies the worker's result, unless a prompt is open.
+pub fn Browser.settle_job(mut b: Browser) needs { std.sys.Fs, RawFs } {
+    if !(b.mode is InputMode.Normal || b.mode is InputMode.ConfirmQuit) || b.job_result is .None { return }
+    let .Some(res) = std.mem.replace(mut b.job_result, .None) else { return }
+    let .Some(run) = std.mem.replace(mut b.running, .None) else { return }
+    // `q` was waiting for this. Stay only when there is a failure to report.
+    b.done = (b.mode is InputMode.ConfirmQuit) && res.failed.is_empty()
+    b.mode = InputMode.Normal
+    b.finish_job(run.kind, res)
+}
+
+/// Copies the worker's counts into the status bar.
+pub fn Browser.show_progress(mut b: Browser, p: CopyProgress) {
+    let .Some(run) = b.running else { return }
+    let item = p.item.load(std.sync.Ordering.Relaxed)
+    let done = p.done.load(std.sync.Ordering.Relaxed)
+    let total = p.total.load(std.sync.Ordering.Relaxed)
+    if item == run.item && done == run.done && total == run.total { return }
+    b.running = .Some(RunningJob { item, done, total, ..run })
+    b.rev += 1
+}
+
+/// Quits, or offers to when a job is still running.
+priv fn Browser.quit(mut b: Browser) {
+    if b.running is .Some(_) { b.mode = InputMode.ConfirmQuit } else { b.done = true }
+    b.rev += 1
+}
+
+/// What the running job is doing, for the status bar.
+pub fn RunningJob.label(r: RunningJob) -> str {
+    if r.stop { return "stopping…" }
+    let verb = match r.kind {
+        JobKind.Copy => "copying",
+        JobKind.Move => "moving",
+        JobKind.Trash => "trashing",
+    }
+    let which = if r.items > 1 && r.item > 0 { " ${r.item}/${r.items}" } else { "" }
+    let how_far = if r.total > 0 { " ${std.num.min(r.done, r.total) * 100 / r.total}% of ${human_size(r.total)}" } else { "…" }
+    "$verb$which$how_far"
 }
 
 pub fn Browser.handle_event(
@@ -760,7 +874,7 @@ pub fn Browser.handle_event(
     mid_w: u64,
     list_y: u64,
     list_h: u64,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, RawFs } {
     match ev {
         terminal.Event.Paste { .. } => {
             let clean = single_line_paste(paste_text)
@@ -899,14 +1013,9 @@ pub fn Browser.handle_event(
                     b.reg_cut = false
                     b.status_msg = if b.reg_paths.is_empty() { "nothing to copy" } else { "yanked ${b.reg_paths.len()} item(s) for copy (press p to paste)" }
                 } else if code == 'p' {
-                    let paths = b.chosen_paths()
-                    if !paths.is_empty() {
-                        b.pending_yank = .Some(std.text.join(paths, "\n"))
-                    }
+                    b.yank_text(std.text.join(b.chosen_paths(), "\n"))
                 } else if code == 'n' {
-                    if b.current_item() is .Some(it) {
-                        b.pending_yank = .Some(it.name.clone())
-                    }
+                    if b.current_item() is .Some(it) { b.yank_text(it.name) }
                 }
                 b.rev += 1
                 return true
@@ -929,12 +1038,7 @@ pub fn Browser.handle_event(
             if b.mode is InputMode.ConfirmTrash {
                 b.mode = InputMode.Normal
                 if code == 'y' || code == 'Y' {
-                    let targets = b.chosen_paths()
-                    let res = trash_entries(targets, b.trash_root, b.now_ns, b.protected_dirs())
-                    b.remove_paths_from_state(res.succeeded, true)
-                    b.mark_other_tabs_dirty()
-                    let _ = b.reload("")
-                    b.status_msg = format_batch_status("trashed", res)
+                    b.start_job(Job { kind: JobKind.Trash, paths: b.chosen_paths(), dest: b.trash_root.clone(), now_ns: b.now_ns, protected: b.protected_dirs() })
                 } else {
                     b.status_msg = "cancelled"
                     b.rev += 1
@@ -944,17 +1048,18 @@ pub fn Browser.handle_event(
             if b.mode is InputMode.ConfirmPaste {
                 b.mode = InputMode.Normal
                 if code == 'y' || code == 'Y' {
-                    let dst = b.tabs[b.active_tab].cwd.clone()
-                    let cut = b.reg_cut
-                    let res = paste_entries(b.reg_paths, dst, cut, b.protected_dirs())
-                    if cut { b.remove_paths_from_state(res.succeeded, true) }
-                    b.mark_other_tabs_dirty()
-                    let _ = b.reload("")
-                    b.status_msg = format_batch_status(if cut { "moved" } else { "copied" }, res)
+                    let kind = if b.reg_cut { JobKind.Move } else { JobKind.Copy }
+                    b.start_job(Job { kind, paths: b.reg_paths.clone(), dest: b.cwd(), now_ns: b.now_ns, protected: b.protected_dirs() })
                 } else {
                     b.status_msg = "cancelled"
                     b.rev += 1
                 }
+                return true
+            }
+            if b.mode is InputMode.ConfirmQuit {
+                b.mode = InputMode.Normal
+                if code == 'y' || code == 'Y' { b.done = true } else { b.picked = [] }
+                b.rev += 1
                 return true
             }
 
@@ -1056,19 +1161,17 @@ pub fn Browser.handle_event(
             // Normal mode.
             b.status_msg = ""
 
-            if code == 'q' {
-                b.done = true
-                b.rev += 1
-                return true
-            }
+            if code == 'q' { b.quit(); return true }
             if code == terminal.KEY_ESCAPE {
                 let idx = b.active_tab
-                if !b.tabs[idx].filter.is_empty() {
+                if b.running is .Some(run) {
+                    b.running = .Some(RunningJob { stop: true, ..run })
+                    b.rev += 1
+                } else if !b.tabs[idx].filter.is_empty() {
                     b.tabs[idx].filter = ""
                     b.apply_filter("")
                 } else {
-                    b.done = true
-                    b.rev += 1
+                    b.quit()
                 }
                 return true
             }
@@ -1110,8 +1213,7 @@ pub fn Browser.handle_event(
                         b.enter_dir(it.path, "")
                     } else if b.pick_mode {
                         b.picked = b.chosen_paths()
-                        b.done = true
-                        b.rev += 1
+                        b.quit()
                     } else if b.read_only {
                         b.status_msg = "read-only mode (editor disabled)"
                         b.rev += 1
@@ -1200,29 +1302,9 @@ pub fn Browser.handle_event(
                 b.switch_tab((code - '1').to_u64())
                 return true
             }
-            if code == 'J' {
-                let idx = b.active_tab
-                let total = match b.tabs[idx].preview.kind {
-                    PreviewKind.Text => b.tabs[idx].preview.lines.len(),
-                    PreviewKind.Markdown => b.tabs[idx].preview.lines.len(),
-                    PreviewKind.Dir => b.tabs[idx].preview.dir_items.len(),
-                    _ => 0,
-                }
-                let max_scroll = if total > preview_rows { total - preview_rows } else { 0 }
-                let step = std.num.min(5u64, std.num.max(1u64, preview_rows / 2))
-                if b.tabs[idx].preview_scroll < max_scroll {
-                    b.tabs[idx].preview_scroll = std.num.min(b.tabs[idx].preview_scroll + step, max_scroll)
-                    b.rev += 1
-                }
-                return true
-            }
-            if code == 'K' {
-                let idx = b.active_tab
-                let step = std.num.min(5u64, std.num.max(1u64, preview_rows / 2))
-                if b.tabs[idx].preview_scroll > 0 {
-                    b.tabs[idx].preview_scroll = if b.tabs[idx].preview_scroll >= step { b.tabs[idx].preview_scroll - step } else { 0 }
-                    b.rev += 1
-                }
+            if code == 'J' || code == 'K' {
+                let step = std.num.min(5u64, std.num.max(1u64, preview_rows / 2)).to_i64()
+                b.scroll_preview(if code == 'J' { step } else { -step }, preview_rows)
                 return true
             }
 
@@ -1255,11 +1337,14 @@ pub fn Browser.handle_event(
         },
         terminal.Event.Mouse { kind, button, col, row, .. } => {
             if !(b.mode is InputMode.Normal) { return false }
-            if kind == terminal.MOUSE_SCROLL_UP { b.move_by(-3, viewport); return true }
-            if kind == terminal.MOUSE_SCROLL_DOWN { b.move_by(3, viewport); return true }
+            let c = col.to_u64()
+            let r = row.to_u64()
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 3 }
+                if c >= mid_x + mid_w { b.scroll_preview(delta, preview_rows) } else { b.move_by(delta, viewport) }
+                return true
+            }
             if kind == terminal.MOUSE_PRESS && button == 0 {
-                let c = col.to_u64()
-                let r = row.to_u64()
                 if c >= mid_x && c < mid_x + mid_w && r >= list_y && r < list_y + list_h {
                     let idx = b.active_tab
                     let target = b.tabs[idx].scroll + (r - list_y)
@@ -1274,6 +1359,7 @@ pub fn Browser.handle_event(
             false
         },
         terminal.Event.Resize { .. } => { b.rev += 1; true },
+        terminal.Event.Background { light, .. } => { b.light = light; b.rev += 1; true },
         _ => false,
     }
 }

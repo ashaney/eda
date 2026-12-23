@@ -129,10 +129,201 @@ pub fn empty_git() -> GitInfo {
     }
 }
 
+/// `dests[i]` is where `succeeded[i]` ended up.
 pub struct BatchResult {
     pub succeeded: Vec<str>
+    pub dests: Vec<str>
     pub failed: Vec<str>
     pub last_err: str
+}
+
+// ---------- Names that are not valid UTF-8 ----------
+//
+// Paths are `str` throughout Eda, but the system allows any bytes in a file name. Each byte that is
+// not valid UTF-8 is kept as one private character, U+10FF00 plus the byte. `os_path` turns those
+// back into the original bytes whenever a path goes to the system, and `shown` writes them as \xE9.
+
+/// Decodes an escaped byte at `i`. U+10FF80..U+10FFFF is F4 8F BE 80 to F4 8F BF BF in UTF-8.
+priv fn raw_byte_at(s: [u8], i: u64) -> Option<u8> {
+    if i + 4 > s.len() || s[i] != 0xF4 || s[i + 1] != 0x8F || s[i + 2] < 0xBE { return .None }
+    .Some(0x80u8 + (s[i + 2] - 0xBE) * 64 + (s[i + 3] - 0x80))
+}
+
+/// Whether `s` holds an escaped byte, which rules out the calls that only take `str` paths.
+pub fn has_raw(s: [u8]) -> bool {
+    let n = s.len()
+    let at = s.find_byte(0, n, 0xF4)
+    while at < n {
+        if raw_byte_at(s, at) is .Some(_) { return true }
+        at = s.find_byte(at + 1, n, 0xF4)
+    }
+    false
+}
+
+/// Turns a name from the system into a `str`, escaping whatever is not valid UTF-8.
+pub fn name_from_bytes(b: [u8]) -> str {
+    if !has_raw(b) {
+        if (try std.text.from_utf8_slice(b)) is .Ok(s) { return s }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        // A name that really holds one of the private characters is escaped too, so it survives.
+        if raw_byte_at(b, i) is .None {
+            if (try std.bytes.decode_utf8_at(b, i)) is .Ok(d) {
+                out.push_char(d.c)
+                i += d.len
+                continue
+            }
+        }
+        if std.text.Char.check(0x10FF00 + b[i].to_u32()) is .Some(c) { out.push_char(c) }
+        i += 1
+    }
+    out
+}
+
+/// The bytes the system knows `path` by.
+pub fn raw_bytes(path: str) -> std.bytes.Bytes {
+    let b: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    if !has_raw(b) {
+        out.push_bytes(b)
+        return out
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if raw_byte_at(b, i) is .Some(raw) {
+            out.push_byte(raw)
+            i += 4
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn os_path(path: str) -> std.path.OsPath { std.path.OsPath.from_owned_bytes(raw_bytes(path)) }
+
+/// The file work `std.sys.Fs` cannot do: folders whose names are any bytes, and copying in steps.
+pub shareable service RawFs {
+    fn list(dir: std.path.OsPath) -> Option<Vec<std.sys.DirEntry>>;
+    fn current_dir() -> str;
+    fn read_link(dir: std.path.OsPath, leaf: str) -> Option<str>;
+    fn symlink(target: str, dir: std.path.OsPath, leaf: str) -> bool;
+    fn remove_tree(dir: std.path.OsPath, leaf: [u8]) -> bool;
+    /// Copies up to `COPY_STEP` bytes at `at` inside the kernel, or answers the errno.
+    fn copy_step(from: std.os.Fd, to: std.os.Fd, at: u64) -> Result<u64, i32>;
+    fn set_mode(fd: std.os.Fd, mode: u32);
+}
+
+pub layer RawFs.Live: RawFs needs { std.os.Libc, std.sys.FsSys, walk.DarwinBulkSys } {
+    fn list(dir: std.path.OsPath) -> Option<Vec<std.sys.DirEntry>> {
+        let scratch = std.bytes.Bytes.new()
+        let names = std.bytes.Bytes.new()
+        let items: Vec<walk.RawDirItem> = []
+        let cfg = walk.RawListConfig { scan_ignore_dots: false, sort_entries: false }
+        let ok = try {
+            let fd = std.os.DirFd.open_path_bytes(dir.view_of(), true)?
+            defer std.os.DirFd.close_quiet(move fd)
+            let _ = walk.list_dir_raw(fd, cfg, |_name: [u8]| -> bool { true }, mut scratch, mut names, mut items)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !ok { return .None }
+        let out: Vec<std.sys.DirEntry> = Vec.with_capacity<std.sys.DirEntry>(items.len())
+        for it in items {
+            let from = it.off.to_u64()
+            let name = name_from_bytes(names.view_range(from, from + it.len.to_u64()))
+            out.push(std.sys.DirEntry { name, kind: it.kind, hidden: it.hidden })
+        }
+        .Some(out)
+    }
+
+    fn current_dir() -> str {
+        let buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+        if std.sys.FsSys.getcwd(mut buf.slice_mut(0, 4096)) == 0 { return "" }
+        let bytes = buf.view_of()
+        name_from_bytes(bytes[0..bytes.find_byte(0, 4096, 0)])
+    }
+
+    fn read_link(dir: std.path.OsPath, leaf: str) -> Option<str> {
+        let buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+        let n = try {
+            let fd = std.os.DirFd.open_path_bytes(dir.view_of(), true)?
+            defer std.os.DirFd.close_quiet(move fd)
+            std.os.readlinkat(fd, leaf, mut buf.slice_mut(0, 4096))?
+        } catch {
+            std.os.Errno { .. } => 0u64,
+        }
+        if n == 0 { return .None }
+        match (try std.text.from_utf8_slice(buf.view_of()[0..n])) {
+            .Ok(t) => .Some(t),
+            .Err(_) => .None,
+        }
+    }
+
+    fn symlink(target: str, dir: std.path.OsPath, leaf: str) -> bool {
+        try {
+            let fd = std.os.DirFd.open_path_bytes(dir.view_of(), true)?
+            defer std.os.DirFd.close_quiet(move fd)
+            std.os.symlinkat(target, fd, leaf)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+
+    fn remove_tree(dir: std.path.OsPath, leaf: [u8]) -> bool {
+        try {
+            let fd = std.os.DirFd.open_path_bytes(dir.view_of(), true)?
+            defer std.os.DirFd.close_quiet(move fd)
+            fd.remove_tree_at_bytes(leaf)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+
+    fn copy_step(from: std.os.Fd, to: std.os.Fd, at: u64) -> Result<u64, i32> {
+        if std.os.linux() {
+            let off_in = at.to_i64()
+            let off_out = at.to_i64()
+            match (try std.sys.FsSys.copy_file_range(from.borrow().raw_fd(), mut off_in, to.borrow().raw_fd(), mut off_out, COPY_STEP, 0u32)) {
+                .Ok(n) => .Ok(n.to_u64()),
+                .Err(std.os.Errno { code }) => .Err(code),
+            }
+        } else {
+            .Err(std.os.ENOSYS)
+        }
+    }
+
+    fn set_mode(fd: std.os.Fd, mode: u32) {
+        if (try std.os.fchmod(fd.borrow().raw_fd(), mode)) is .Err(_) { () }
+    }
+}
+
+/// `s` made safe to draw, with escaped bytes spelled out.
+pub fn shown(s: str) -> str {
+    let safe = terminal.sanitize(s)
+    if !has_raw(safe) { return safe }
+    let hex = "0123456789ABCDEF"
+    let b: [u8] = safe
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if raw_byte_at(b, i) is .Some(raw) {
+            out.push_str("\\x")
+            out.push_byte(hex.byte((raw >> 4).to_u64()))
+            out.push_byte(hex.byte((raw & 15).to_u64()))
+            i += 4
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn join_path(dir: str, name: str) -> str {
@@ -231,17 +422,43 @@ pub fn is_markdown_name(name: str) -> bool {
 
 priv fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
-/// Orders names without regard to ASCII case. Names that differ only in case order by their bytes.
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Orders names without regard to ASCII case and digits by their value, so `file2` comes before
+/// `file10`. Names this finds equal, such as `a1` and `A01`, order by their bytes.
 priv fn name_cmp(a: str, b: str) -> Ordering {
     let x: [u8] = a
     let y: [u8] = b
-    let n = std.num.min(x.len(), y.len())
-    for i in 0..n {
-        let p = ascii_lower(x[i])
-        let q = ascii_lower(y[i])
-        if p != q { return if p < q { Ordering.Less } else { Ordering.Greater } }
+    let i: u64 = 0
+    let shorter = std.num.min(x.len(), y.len())
+    while i < shorter && ascii_lower(x[i]) == ascii_lower(y[i]) { i += 1 }
+    // Numbers compare as a whole, so go back to where the one around the first difference starts.
+    while i > 0 && is_digit(x[i - 1]) { i -= 1 }
+    let j = i
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            while i < x.len() && x[i] == '0' { i += 1 }
+            while j < y.len() && y[j] == '0' { j += 1 }
+            // Without leading zeros the longer number is larger, and equal lengths compare digit by digit.
+            let diff = Ordering.Equal
+            while i < x.len() && j < y.len() && is_digit(x[i]) && is_digit(y[j]) {
+                if diff is .Equal { diff = x[i].cmp(y[j]) }
+                i += 1
+                j += 1
+            }
+            if i < x.len() && is_digit(x[i]) { return Ordering.Greater }
+            if j < y.len() && is_digit(y[j]) { return Ordering.Less }
+            if !(diff is .Equal) { return diff }
+        } else {
+            let p = ascii_lower(x[i])
+            let q = ascii_lower(y[j])
+            if p != q { return p.cmp(q) }
+            i += 1
+            j += 1
+        }
     }
-    if x.len() != y.len() { return if x.len() < y.len() { Ordering.Less } else { Ordering.Greater } }
+    if i < x.len() { return Ordering.Greater }
+    if j < y.len() { return Ordering.Less }
     a.cmp(b)
 }
 
@@ -266,13 +483,24 @@ priv fn sort_rows(mut rows: Vec<Entry>, sort: SortMode) {
     }
 }
 
-/// Validates that `dir` resolves to a readable directory.
-pub fn validate_directory(dir: str) -> Result<str, str> needs { std.sys.Fs } {
-    let resolved = match (try std.sys.Fs.resolve(dir)) {
-        .Ok(r) => r,
-        .Err(_) => return .Err("not found: $dir"),
+/// Follows every symlink in `path`. `Fs.resolve` cannot take escaped names, so a path that holds one
+/// is only normalized.
+priv fn resolve_path(path: str) -> Option<str> needs { std.sys.Fs, RawFs } {
+    let full = if path.starts_with("/") { path.clone() } else { join_path(RawFs.current_dir(), path) }
+    if has_raw(full) {
+        if (try std.sys.Fs.exists_os(os_path(full))) is .Ok(true) { return .Some(std.path.normalize(full)) }
+        return .None
     }
-    let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))) {
+    match (try std.sys.Fs.resolve(path)) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+/// Validates that `dir` resolves to a readable directory.
+pub fn validate_directory(dir: str) -> Result<str, str> needs { std.sys.Fs, RawFs } {
+    let .Some(resolved) = resolve_path(dir) else { return .Err("not found: $dir") }
+    let st = match (try std.sys.Fs.stat_follow_os(os_path(resolved))) {
         .Ok(s) => s,
         .Err(std.sys.IoError { kind, .. }) => match kind {
             std.sys.IoKind.NotFound => return .Err("not found: $resolved"),
@@ -284,7 +512,7 @@ pub fn validate_directory(dir: str) -> Result<str, str> needs { std.sys.Fs } {
         return .Err("not a directory: $resolved")
     }
     // Opening the folder needs the same permission as listing it, without reading every entry.
-    match (try std.sys.Fs.open_os(std.path.OsPath.from_str(resolved), std.sys.OpenHow.ReadNonBlock)) {
+    match (try std.sys.Fs.open_os(os_path(resolved), std.sys.OpenHow.ReadNonBlock)) {
         .Ok(fd) => {
             std.sys.Fs.close_quiet(move fd)
             .Ok(resolved)
@@ -293,11 +521,43 @@ pub fn validate_directory(dir: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
-/// Lists `dir`. Sorting by name needs no sizes or dates, so those wait for `hydrate`.
-pub fn list_directory(dir: str, show_hidden: bool, sort: SortMode) -> (Listing, str) needs { std.sys.Fs } {
-    let found = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => return (empty_listing(), "cannot read $dir"),
+/// Reads the name and kind of everything in `dir`, or `.None` when it cannot be read.
+priv fn read_names(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs, RawFs } {
+    if has_raw(dir) { return RawFs.list(os_path(dir)) }
+    let found = match (try std.sys.Fs.list_lossless(dir)) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
     }
+    let out = std.mem.take(mut found.entries)
+    for i in 0..out.len() {
+        if has_raw(out[i].name) { out[i].name = name_from_bytes(out[i].name) }
+    }
+    for bytes in found.invalid {
+        let name = name_from_bytes(bytes)
+        let kind = match (try std.sys.Fs.stat_os(os_path(join_path(dir, name)))) {
+            .Ok(st) => st.kind,
+            .Err(_) => std.sys.FileKind.Other,
+        }
+        out.push(std.sys.DirEntry { name, kind, hidden: false })
+    }
+    .Some(out)
+}
+
+/// Reads where a symlink points, or `.None` when its name or its target is not valid UTF-8.
+priv fn read_link(path: str) -> Option<str> needs { std.sys.Fs, RawFs } {
+    if !has_raw(path) {
+        return match (try std.sys.Fs.read_link(path)) {
+            .Ok(t) => .Some(t),
+            .Err(_) => .None,
+        }
+    }
+    let leaf = base_name_of(path)
+    if has_raw(leaf) { .None } else { RawFs.read_link(os_path(parent_of(path)), leaf) }
+}
+
+/// Lists `dir`. Sorting by name needs no sizes or dates, so those wait for `hydrate`.
+pub fn list_directory(dir: str, show_hidden: bool, sort: SortMode) -> (Listing, str) needs { std.sys.Fs, RawFs } {
+    let .Some(found) = read_names(dir) else { return (empty_listing(), "cannot read $dir") }
     let rows: Vec<Entry> = Vec.with_capacity<Entry>(found.len())
     let links: Map<str, str> = Map.new()
     for e in move found {
@@ -320,17 +580,17 @@ pub fn list_directory(dir: str, show_hidden: bool, sort: SortMode) -> (Listing, 
     (Listing { dir: dir.clone(), rows: move rows, links: move links }, "")
 }
 
-priv fn read_meta(mut row: Entry, mut links: Map<str, str>, dir: str) needs { std.sys.Fs } {
+priv fn read_meta(mut row: Entry, mut links: Map<str, str>, dir: str) needs { std.sys.Fs, RawFs } {
     row.has_meta = true
     let full = join_path(dir, row.name)
-    if (try std.sys.Fs.stat(full)) is .Ok(st) {
+    if (try std.sys.Fs.stat_os(os_path(full))) is .Ok(st) {
         row.size = st.len
         row.mtime_ns = st.modified.ns
         row.mode = st.mode
     }
     if row.is_symlink {
-        if (try std.sys.Fs.read_link(full)) is .Ok(t) { links.insert(row.name.clone(), t) }
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(tst) {
+        if read_link(full) is .Some(t) { links.insert(row.name.clone(), t) }
+        if (try std.sys.Fs.stat_follow_os(os_path(full))) is .Ok(tst) {
             row.is_dir = tst.kind is .Dir
             if !row.is_dir { row.size = tst.len }
         }
@@ -339,7 +599,7 @@ priv fn read_meta(mut row: Entry, mut links: Map<str, str>, dir: str) needs { st
 }
 
 /// Reads the size, date and mode of a row about to be drawn, unless it already has them.
-pub fn hydrate(mut l: Listing, i: u64) needs { std.sys.Fs } {
+pub fn hydrate(mut l: Listing, i: u64) needs { std.sys.Fs, RawFs } {
     if i < l.rows.len() && !l.rows[i].has_meta { read_meta(mut l.rows[i], mut l.links, l.dir) }
 }
 
@@ -475,7 +735,7 @@ priv fn split_preview_lines(s: str, max_lines: u64) -> (Vec<str>, bool) {
     (out, more)
 }
 
-pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u64) -> Preview needs { std.sys.Fs } {
+pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u64) -> Preview needs { std.sys.Fs, RawFs } {
     if item.is_dir {
         let (children, err) = list_directory(item.path, show_hidden, sort)
         if !err.is_empty() {
@@ -485,7 +745,7 @@ pub fn load_preview(item: Item, show_hidden: bool, sort: SortMode, preview_w: u6
         return Preview { path: item.path.clone(), kind: PreviewKind.Dir, lang: "", summary, lines: [], dir_items: children, render_width: preview_w }
     }
 
-    let fd = match (try std.sys.Fs.open_os(std.path.OsPath.from_str(item.path), std.sys.OpenHow.ReadNonBlock)) {
+    let fd = match (try std.sys.Fs.open_os(os_path(item.path), std.sys.OpenHow.ReadNonBlock)) {
         .Ok(f) => f,
         .Err(_) => {
             return Preview {
@@ -629,7 +889,7 @@ pub fn FolderWatch.close(w: FolderWatch) needs { std.sys.Fs } {
 }
 
 priv fn dir_mtime(path: str) -> i64 needs { std.sys.Fs } {
-    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+    match (try std.sys.Fs.stat_follow_os(os_path(path))) {
         .Ok(st) => st.modified.ns,
         .Err(_) => 0,
     }
@@ -645,7 +905,7 @@ pub fn FolderWatch.set(mut w: FolderWatch, paths: Vec<str>) needs { std.sys.Fs }
         }
         if found { continue }
         if w.fd >= 0 {
-            let wd = std.sys.pal_watch_linux_add_watch(w.fd, std.bytes.of_str(p).view_of(), WATCH_MASK)
+            let wd = std.sys.pal_watch_linux_add_watch(w.fd, raw_bytes(p).view_of(), WATCH_MASK)
             next.push(WatchedDir { path: p.clone(), wd, mtime_ns: 0, changed: false })
         } else {
             next.push(WatchedDir { path: p.clone(), wd: -1, mtime_ns: dir_mtime(p), changed: false })
@@ -738,7 +998,7 @@ pub fn create_entry(dir: str, raw_name: str) -> Result<str, str> needs { std.sys
     }
     let full = join_path(dir, clean)
     if want_dir {
-        match (try std.sys.Fs.create_dir_mode(full, 0o755)) {
+        match (try std.sys.Fs.create_dir_mode_os(os_path(full), 0o755)) {
             .Ok(_) => .Ok(full),
             .Err(std.sys.IoError { kind, .. }) => match kind {
                 std.sys.IoKind.Exists => .Err("already exists: $clean"),
@@ -746,7 +1006,7 @@ pub fn create_entry(dir: str, raw_name: str) -> Result<str, str> needs { std.sys
             },
         }
     } else {
-        match (try std.sys.Fs.open(full, std.sys.OpenHow.CreateNew)) {
+        match (try std.sys.Fs.open_os(os_path(full), std.sys.OpenHow.CreateNew)) {
             .Ok(fd) => {
                 std.sys.Fs.close_quiet(move fd)
                 .Ok(full)
@@ -760,7 +1020,7 @@ pub fn create_entry(dir: str, raw_name: str) -> Result<str, str> needs { std.sys
 }
 
 priv fn file_id_of(path: str, follow: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } {
-    let os_p = std.path.OsPath.from_str(path)
+    let os_p = os_path(path)
     let st_res = if follow { try std.sys.Fs.stat_follow_os(os_p) } else { try std.sys.Fs.stat_os(os_p) }
     match st_res {
         .Ok(st) => st.file_id(),
@@ -769,9 +1029,9 @@ priv fn file_id_of(path: str, follow: bool) -> Option<std.sys.FileId> needs { st
 }
 
 /// Checks if `src` is identical to or an ancestor of `dest_dir` (including through symlink aliases).
-pub fn is_same_or_ancestor(src: str, dest_dir: str) -> bool needs { std.sys.Fs } {
-    let src_res = match (try std.sys.Fs.resolve(src)) { .Ok(r) => r, .Err(_) => std.path.normalize(src) }
-    let dst_res = match (try std.sys.Fs.resolve(dest_dir)) { .Ok(r) => r, .Err(_) => std.path.normalize(dest_dir) }
+pub fn is_same_or_ancestor(src: str, dest_dir: str) -> bool needs { std.sys.Fs, RawFs } {
+    let src_res = resolve_path(src) ?? std.path.normalize(src)
+    let dst_res = resolve_path(dest_dir) ?? std.path.normalize(dest_dir)
     if src_res == dst_res || src_res == "/" { return true }
     if dst_res.starts_with("$src_res/") { return true }
 
@@ -792,7 +1052,7 @@ pub fn is_same_or_ancestor(src: str, dest_dir: str) -> bool needs { std.sys.Fs }
 }
 
 /// True if `target` is root, matches any protected directory, or is an ancestor of any protected directory.
-pub fn is_protected_path(target: str, protected_dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+pub fn is_protected_path(target: str, protected_dirs: Vec<str>) -> bool needs { std.sys.Fs, RawFs } {
     let norm = std.path.normalize(target)
     if norm == "/" || norm.is_empty() { return true }
     for p in protected_dirs {
@@ -802,86 +1062,179 @@ pub fn is_protected_path(target: str, protected_dirs: Vec<str>) -> bool needs { 
     false
 }
 
-/// Pre-flights a tree before recursive copy or cross-device move: rejects non-UTF-8 entries,
-/// mount-point crossings (`st.dev != root_dev`), special files, and excessive depth.
-priv fn preflight_tree(path: str, root_dev: u64, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+/// How far a copy has got, shared between the thread doing it and the screen. Setting `stop` ends
+/// the copy within one step and removes what it had made of the current item.
+pub struct CopyProgress {
+    /// Which item is being copied, from 1.
+    pub item: Atomic<u64>
+    pub total: Atomic<u64>
+    pub done: Atomic<u64>
+    pub stop: Atomic<bool>
+}
+
+pub fn CopyProgress.new() -> CopyProgress {
+    CopyProgress { item: Atomic.new<u64>(0), total: Atomic.new<u64>(0), done: Atomic.new<u64>(0), stop: Atomic.new<bool>(false) }
+}
+
+pub fn CopyProgress.stopped(p: CopyProgress) -> bool { p.stop.load(std.sync.Ordering.Relaxed) }
+
+pub fn CopyProgress.reset(p: CopyProgress) {
+    p.item.store(0, std.sync.Ordering.Relaxed)
+    p.start_item(0)
+    p.stop.store(false, std.sync.Ordering.Relaxed)
+}
+
+/// Starts counting again for an item of `size` bytes.
+priv fn CopyProgress.start_item(p: CopyProgress, size: u64) {
+    p.done.store(0, std.sync.Ordering.Relaxed)
+    p.total.store(size, std.sync.Ordering.Relaxed)
+}
+
+/// Pre-flights a tree before recursive copy or cross-device move and returns its size in bytes.
+/// Rejects mount-point crossings (`st.dev != root_dev`), special files, and excessive depth.
+priv fn preflight_tree(path: str, root_dev: u64, depth: u64, p: CopyProgress) -> Result<u64, str> needs { std.sys.Fs, RawFs } {
     if depth > 48 { return .Err("directory nested too deeply") }
-    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path))) {
+    if p.stopped() { return .Err("stopped") }
+    let st = match (try std.sys.Fs.stat_os(os_path(path))) {
         .Ok(s) => s,
         .Err(_) => return .Err("cannot stat $path"),
     }
     if root_dev != 0 && st.dev != 0 && st.dev != root_dev {
         return .Err("refusing to cross mount boundary at ${base_name_of(path)}")
     }
-    if st.kind is .Symlink || st.kind is .File {
-        return .Ok(())
-    }
+    if st.kind is .File { return .Ok(st.len) }
+    if st.kind is .Symlink { return .Ok(0) }
     if !(st.kind is .Dir) {
         return .Err("cannot copy special file ${base_name_of(path)}")
     }
-    let listing = match (try std.sys.Fs.list_lossless(path)) {
-        .Ok(l) => l,
-        .Err(_) => return .Err("cannot list ${base_name_of(path)}"),
-    }
-    if !listing.invalid.is_empty() {
-        return .Err("refusing copy/move: non-UTF-8 filename in ${base_name_of(path)}")
-    }
-    for e in listing.entries {
-        preflight_tree(join_path(path, e.name), root_dev, depth + 1)?
-    }
-    .Ok(())
+    let .Some(entries) = read_names(path) else { return .Err("cannot list ${base_name_of(path)}") }
+    let size: u64 = 0
+    for e in entries { size += preflight_tree(join_path(path, e.name), root_dev, depth + 1, p)? }
+    .Ok(size)
 }
 
-/// Recursively copies `src` to nonexistent `dst`, preserving file permissions and symlinks,
-/// using streaming `Fs.copy_file_with` (no whole-file RAM buffering, no overwrite).
-/// With `keep_times`, files and directories also keep their modification dates (used for moves).
-priv fn copy_tree_exclusive(src: str, dst: str, depth: u64, keep_times: bool) -> Result<(), str> needs { std.sys.Fs } {
-    if depth > 48 { return .Err("directory nested too deeply") }
-    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
-        .Ok(s) => s,
-        .Err(_) => return .Err("cannot stat $src"),
-    }
-    if st.kind is .Symlink {
-        let target = match (try std.sys.Fs.read_link(src)) {
-            .Ok(t) => t,
-            .Err(_) => return .Err("cannot read symlink ${base_name_of(src)}"),
+/// How much to copy between looks at `stop`: enough to stay fast, and quick even on slow disks.
+priv const COPY_STEP: u64 = 8_388_608
+
+priv fn copy_contents(from: std.os.Fd, to: std.os.Fd, p: CopyProgress) -> Result<(), str> needs { std.sys.Fs, RawFs } {
+    let at: u64 = 0
+    let in_kernel = std.os.linux()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if p.stopped() { return .Err("stopped") }
+        let n: u64 = 0
+        if in_kernel {
+            // The kernel shares the blocks instead of copying them where the filesystem can.
+            match RawFs.copy_step(from, to, at) {
+                .Ok(moved) => n = moved,
+                .Err(code) => {
+                    if code == std.os.EINTR { continue }
+                    if at > 0 || !std.os.copy_range_unsupported(code) {
+                        return .Err(std.sys.IoKind.message(std.sys.io_of(code, "").kind))
+                    }
+                },
+            }
+            // Either the kernel cannot copy this pair, or it is a file like those in /proc that
+            // reports no length. Reading it settles which.
+            if n == 0 && at == 0 { in_kernel = false; continue }
+        } else {
+            buf.clear()
+            match (try std.sys.Fs.read_at(from, at, 1_048_576, mut buf)) {
+                .Ok(got) => n = got,
+                .Err(std.sys.IoError { kind, .. }) => return .Err(std.sys.IoKind.message(kind)),
+            }
+            let wrote: u64 = 0
+            while wrote < n {
+                match (try std.sys.Fs.write_at(to, at + wrote, buf.view_range(wrote, n))) {
+                    .Ok(k) => wrote += k,
+                    .Err(std.sys.IoError { kind, .. }) => return .Err(std.sys.IoKind.message(kind)),
+                }
+            }
         }
-        return match (try std.sys.Fs.symlink(target, dst)) {
-            .Ok(_) => .Ok(()),
-            .Err(_) => .Err("cannot recreate symlink ${base_name_of(dst)}"),
-        }
+        if n == 0 { return .Ok(()) }
+        at += n
+        let _ = p.done.fetch_add(n, std.sync.Ordering.Relaxed)
     }
-    if st.kind is .File {
+}
+
+/// Copies one regular file to nonexistent `dst`, removing `dst` again if that fails or is stopped.
+priv fn copy_file_exclusive(src: str, dst: str, st: std.sys.Stat, keep_times: bool, p: CopyProgress) -> Result<(), str> needs { std.sys.Fs, RawFs } {
+    let name = base_name_of(src)
+    if !std.os.linux() && !has_raw(src) && !has_raw(dst) {
+        // On macOS this clones the file in one call, which is instant on APFS.
         let opts = std.sys.CopyOptions {
             overwrite: std.sys.CopyOverwrite.FailIfExists,
             mode: std.sys.CopyMode.Preserve,
         }
         return match (try std.sys.Fs.copy_file_with(src, dst, opts)) {
             .Ok(_) => {
+                let _ = p.done.fetch_add(st.len, std.sync.Ordering.Relaxed)
                 if keep_times { copy_mtime(dst, st.modified) }
                 .Ok(())
             },
-            .Err(std.sys.IoError { kind, .. }) => match kind {
-                std.sys.IoKind.Exists => .Err("destination already exists: ${base_name_of(dst)}"),
-                _ => .Err("copy failed for ${base_name_of(src)}"),
-            },
+            .Err(std.sys.IoError { kind, .. }) => .Err("$name: ${std.sys.IoKind.message(kind)}"),
         }
     }
+    let from = match (try std.sys.Fs.open_os(os_path(src), std.sys.OpenHow.ReadNonBlockNoFollow)) {
+        .Ok(f) => f,
+        .Err(std.sys.IoError { kind, .. }) => return .Err("$name: ${std.sys.IoKind.message(kind)}"),
+    }
+    defer std.sys.Fs.close_quiet(move from)
+    // Only the owner can open the copy until it is complete.
+    let to = match (try std.sys.Fs.open_mode_os(os_path(dst), std.sys.OpenHow.CreateNew, 0o600)) {
+        .Ok(f) => f,
+        .Err(std.sys.IoError { kind, .. }) => return .Err("$name: ${std.sys.IoKind.message(kind)}"),
+    }
+    let res = copy_contents(from, to, p)
+    if res is .Ok(_) {
+        RawFs.set_mode(to, (st.mode & 0o777u16).to_u32())
+        if keep_times {
+            let at = std.sys.FileTime.At { value: st.modified }
+            if (try std.sys.Fs.set_times_fd(to, std.sys.FileTime.Omit, at)) is .Err(_) { () }
+        }
+    }
+    // Some filesystems report a full disk only when the file is closed.
+    if (try std.sys.Fs.close(move to)) is .Err(std.sys.IoError { kind, .. }) {
+        if res is .Ok(_) { res = .Err(std.sys.IoKind.message(kind)) }
+    }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(why) => {
+            cleanup_file(dst)
+            .Err(if why == "stopped" { why } else { "$name: $why" })
+        },
+    }
+}
+
+/// Creates a symlink at `link`. Its own name has to be valid UTF-8; the folder it goes in does not.
+priv fn make_link(target: str, link: str) -> bool needs { std.sys.Fs, RawFs } {
+    if !has_raw(link) { return (try std.sys.Fs.symlink(target, link)) is .Ok(_) }
+    let leaf = base_name_of(link)
+    !has_raw(leaf) && RawFs.symlink(target, os_path(parent_of(link)), leaf)
+}
+
+/// Recursively copies `src` to nonexistent `dst`, preserving file permissions and symlinks.
+/// With `keep_times`, files and directories also keep their modification dates (used for moves).
+priv fn copy_tree_exclusive(src: str, dst: str, depth: u64, keep_times: bool, p: CopyProgress) -> Result<(), str> needs { std.sys.Fs, RawFs } {
+    if depth > 48 { return .Err("directory nested too deeply") }
+    let st = match (try std.sys.Fs.stat_os(os_path(src))) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("cannot stat $src"),
+    }
+    if st.kind is .Symlink {
+        let .Some(target) = read_link(src) else { return .Err("cannot read symlink ${base_name_of(src)}") }
+        return if make_link(target, dst) { .Ok(()) } else { .Err("cannot recreate symlink ${base_name_of(src)}") }
+    }
+    if st.kind is .File { return copy_file_exclusive(src, dst, st, keep_times, p) }
     if st.kind is .Dir {
         let mode: u32 = if st.mode != 0 { (st.mode & 0o777u16).to_u32() | 0o700u32 } else { 0o755u32 }
-        match (try std.sys.Fs.create_dir_mode(dst, mode)) {
+        match (try std.sys.Fs.create_dir_mode_os(os_path(dst), mode)) {
             .Ok(_) => (),
             .Err(_) => return .Err("cannot create directory ${base_name_of(dst)}"),
         }
-        let listing = match (try std.sys.Fs.list_lossless(src)) {
-            .Ok(l) => l,
-            .Err(_) => return .Err("cannot list ${base_name_of(src)}"),
-        }
-        if !listing.invalid.is_empty() {
-            return .Err("non-UTF-8 filename in ${base_name_of(src)}")
-        }
-        for e in listing.entries {
-            copy_tree_exclusive(join_path(src, e.name), join_path(dst, e.name), depth + 1, keep_times)?
+        let .Some(entries) = read_names(src) else { return .Err("cannot list ${base_name_of(src)}") }
+        for e in entries {
+            copy_tree_exclusive(join_path(src, e.name), join_path(dst, e.name), depth + 1, keep_times, p)?
         }
         // After the children: adding entries to `dst` changes its own date.
         if keep_times { copy_mtime(dst, st.modified) }
@@ -893,75 +1246,68 @@ priv fn copy_tree_exclusive(src: str, dst: str, depth: u64, keep_times: bool) ->
 /// Best effort: some filesystems cannot store dates, which must not fail the move itself.
 priv fn copy_mtime(dst: str, modified: std.time.Timestamp) needs { std.sys.Fs } {
     let at = std.sys.FileTime.At { value: modified }
-    if (try std.sys.Fs.set_times(dst, std.sys.FileTime.Omit, at)) is .Err(_) { () }
+    if (try std.sys.Fs.open_os(os_path(dst), std.sys.OpenHow.ReadNonBlock)) is .Ok(fd) {
+        if (try std.sys.Fs.set_times_fd(fd, std.sys.FileTime.Omit, at)) is .Err(_) { () }
+        std.sys.Fs.close_quiet(move fd)
+    }
 }
 
-priv fn cleanup_tree(path: str) needs { std.sys.Fs } {
-    if (try std.sys.Fs.remove_tree(path)) is .Err(_) { () }
+/// Deletes a file, a symlink, or a folder with everything in it.
+priv fn remove_all(path: str) -> bool needs { std.sys.Fs, RawFs } {
+    if !has_raw(path) { return (try std.sys.Fs.remove_tree(path)) is .Ok(_) }
+    RawFs.remove_tree(os_path(parent_of(path)), raw_bytes(base_name_of(path)).view_of())
 }
 
 priv fn cleanup_file(path: str) needs { std.sys.Fs } {
-    if (try std.sys.Fs.remove(path)) is .Err(_) { () }
+    if (try std.sys.Fs.remove_os(os_path(path))) is .Err(_) { () }
 }
 
 priv fn cleanup_os(path: std.path.OsPath) needs { std.sys.Fs } {
     if (try std.sys.Fs.remove_os(path)) is .Err(_) { () }
 }
 
-/// Copies `src` to `dst` using a sibling staging directory when `src` is a directory so partial
-/// failures never leave half-copied trees at `dst`.
-priv fn staged_copy(src: str, dst: str, keep_times: bool) -> Result<(), str> needs { std.sys.Fs } {
-    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
+/// Copies `src` under a temporary name beside `dst`, then renames it, so `dst` never shows up
+/// half-copied.
+priv fn staged_copy(src: str, dst: str, keep_times: bool, p: CopyProgress) -> Result<(), str> needs { std.sys.Fs, RawFs } {
+    let st = match (try std.sys.Fs.stat_os(os_path(src))) {
         .Ok(s) => s,
         .Err(_) => return .Err("cannot stat ${base_name_of(src)}"),
     }
-    preflight_tree(src, st.dev, 0)?
-    if !(st.kind is .Dir) {
-        return copy_tree_exclusive(src, dst, 0, keep_times)
+    p.start_item(preflight_tree(src, st.dev, 0, p)?)
+    let (pid, nonce) = std.sys.Fs.temp_seed("eda")
+    let stage = join_path(parent_of(dst), ".eda-stage-$pid-$nonce")
+    let res = copy_tree_exclusive(src, stage, 0, keep_times, p)
+    if res is .Ok(_) && move_entry_safe(stage, dst, p) is .Err(_) {
+        res = if (try std.sys.Fs.exists_os(os_path(dst))) is .Ok(true) {
+            .Err("destination appeared during copy: ${base_name_of(dst)}")
+        } else {
+            .Err("could not finish copying ${base_name_of(src)}")
+        }
     }
-    let par = parent_of(dst)
-    let (pid, nonce) = std.sys.Fs.temp_seed(base_name_of(dst))
-    let stage = join_path(par, ".eda-stage-$pid-$nonce")
-    match copy_tree_exclusive(src, stage, 0, keep_times) {
-        .Err(why) => {
-            cleanup_tree(stage)
-            return .Err(why)
-        },
-        .Ok(_) => (),
-    }
-    if (try std.sys.Fs.exists(dst)) is .Ok(true) {
-        cleanup_tree(stage)
-        return .Err("destination appeared during copy: ${base_name_of(dst)}")
-    }
-    match (try std.sys.Fs.rename(stage, dst)) {
-        .Ok(_) => .Ok(()),
-        .Err(_) => {
-            cleanup_tree(stage)
-            .Err("failed to publish copied directory ${base_name_of(dst)}")
-        },
-    }
+    if res is .Err(_) { let _ = remove_all(stage) }
+    res
 }
 
 /// Same-FS no-overwrite move where possible; only falls back to staged copy + remove on `EXDEV`.
-priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
-    if (try std.sys.Fs.exists(dst)) is .Ok(true) {
+priv fn move_entry_safe(src: str, dst: str, p: CopyProgress) -> Result<(), str> needs { std.sys.Fs, RawFs } {
+    if (try std.sys.Fs.exists_os(os_path(dst))) is .Ok(true) {
         return .Err("destination already exists: ${base_name_of(dst)}")
     }
-    let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
+    let st = match (try std.sys.Fs.stat_os(os_path(src))) {
         .Ok(s) => s,
         .Err(_) => return .Err("cannot stat ${base_name_of(src)}"),
     }
 
     // For regular files and symlinks on the same filesystem, hardlink + unlink is atomic no-replace.
     if st.kind is .File || st.kind is .Symlink {
-        let src_os = std.path.OsPath.from_str(src)
-        let dst_os = std.path.OsPath.from_str(dst)
+        let src_os = os_path(src)
+        let dst_os = os_path(dst)
         match (try std.sys.Fs.link_os(src_os, dst_os)) {
             .Ok(_) => {
-                return match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(src))) {
+                return match (try std.sys.Fs.remove_os(os_path(src))) {
                     .Ok(_) => .Ok(()),
                     .Err(_) => {
-                        cleanup_os(std.path.OsPath.from_str(dst))
+                        cleanup_os(os_path(dst))
                         .Err("failed to unlink source ${base_name_of(src)}")
                     },
                 }
@@ -970,8 +1316,8 @@ priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.F
                 std.sys.IoKind.Exists => return .Err("destination already exists: ${base_name_of(dst)}"),
                 std.sys.IoKind.Other { code } => {
                     if code == std.os.EXDEV {
-                        staged_copy(src, dst, true)?
-                        return match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(src))) {
+                        staged_copy(src, dst, true, p)?
+                        return match (try std.sys.Fs.remove_os(os_path(src))) {
                             .Ok(_) => .Ok(()),
                             .Err(_) => .Err("copied to destination, but could not remove source ${base_name_of(src)}"),
                         }
@@ -982,7 +1328,7 @@ priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.F
         }
     }
 
-    match (try std.sys.Fs.rename(src, dst)) {
+    match (try std.sys.Fs.rename_os(os_path(src), os_path(dst))) {
         .Ok(_) => .Ok(()),
         .Err(std.sys.IoError { kind, .. }) => match kind {
             std.sys.IoKind.Other { code } => {
@@ -990,11 +1336,8 @@ priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.F
                     return .Err("rename failed for ${base_name_of(src)} (errno $code)")
                 }
                 // Cross-device move: preflighted staged copy, then remove original only after copy succeeds.
-                staged_copy(src, dst, true)?
-                match (try std.sys.Fs.remove_tree(src)) {
-                    .Ok(_) => .Ok(()),
-                    .Err(_) => .Err("copied across filesystems, but could not remove source ${base_name_of(src)}"),
-                }
+                staged_copy(src, dst, true, p)?
+                if remove_all(src) { .Ok(()) } else { .Err("copied across filesystems, but could not remove source ${base_name_of(src)}") }
             },
             std.sys.IoKind.Denied => .Err("permission denied moving ${base_name_of(src)}"),
             std.sys.IoKind.Exists => .Err("destination already exists: ${base_name_of(dst)}"),
@@ -1003,7 +1346,7 @@ priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.F
     }
 }
 
-pub fn rename_entry(old_path: str, new_name_raw: str, protected_dirs: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+pub fn rename_entry(old_path: str, new_name_raw: str, protected_dirs: Vec<str>) -> Result<str, str> needs { std.sys.Fs, RawFs } {
     if is_protected_path(old_path, protected_dirs) {
         return .Err("refusing to rename protected directory")
     }
@@ -1013,27 +1356,30 @@ pub fn rename_entry(old_path: str, new_name_raw: str, protected_dirs: Vec<str>) 
     }
     let dst = join_path(parent_of(old_path), new_name)
     if dst == old_path { return .Ok(dst) }
-    move_entry_safe(old_path, dst)?
+    move_entry_safe(old_path, dst, CopyProgress.new())?
     .Ok(dst)
 }
 
 priv fn unique_dest(dir: str, base: str) -> Result<str, str> needs { std.sys.Fs } {
     let cand = join_path(dir, base)
-    if (try std.sys.Fs.exists(cand)) is .Ok(false) { return .Ok(cand) }
+    if (try std.sys.Fs.exists_os(os_path(cand))) is .Ok(false) { return .Ok(cand) }
     let i: u64 = 1
     while i < 1000 {
         let alt = join_path(dir, "${base}.$i")
-        if (try std.sys.Fs.exists(alt)) is .Ok(false) { return .Ok(alt) }
+        if (try std.sys.Fs.exists_os(os_path(alt))) is .Ok(false) { return .Ok(alt) }
         i += 1
     }
     .Err("too many name collisions for $base")
 }
 
-pub fn paste_entries(sources: Vec<str>, dest_dir: str, cut: bool, protected_dirs: Vec<str>) -> BatchResult needs { std.sys.Fs } {
+pub fn paste_entries(sources: Vec<str>, dest_dir: str, cut: bool, protected_dirs: Vec<str>, progress: CopyProgress) -> BatchResult needs { std.sys.Fs, RawFs } {
     let succeeded: Vec<str> = []
+    let dests: Vec<str> = []
     let failed: Vec<str> = []
     let last_err = ""
     for src in sources {
+        let _ = progress.item.fetch_add(1, std.sync.Ordering.Relaxed)
+        if progress.stopped() { failed.push(src.clone()); last_err = "stopped"; continue }
         if is_same_or_ancestor(src, dest_dir) {
             failed.push(src.clone())
             last_err = "cannot paste '${base_name_of(src)}' into itself or a descendant"
@@ -1048,20 +1394,21 @@ pub fn paste_entries(sources: Vec<str>, dest_dir: str, cut: bool, protected_dirs
             .Ok(d) => d,
             .Err(why) => { failed.push(src.clone()); last_err = why; continue },
         }
-        let res = if cut { move_entry_safe(src, dst) } else { staged_copy(src, dst, false) }
+        let res = if cut { move_entry_safe(src, dst, progress) } else { staged_copy(src, dst, false, progress) }
         match res {
-            .Ok(_) => succeeded.push(src.clone()),
+            .Ok(_) => { succeeded.push(src.clone()); dests.push(dst) },
             .Err(why) => { failed.push(src.clone()); last_err = why },
         }
     }
-    BatchResult { succeeded, failed, last_err }
+    BatchResult { succeeded, dests, failed, last_err }
 }
 
 priv fn percent_encode_path(path: str) -> str {
     let hex = "0123456789ABCDEF"
     let out = ""
-    for i in 0..path.len() {
-        let b = path.byte(i)
+    let bytes = raw_bytes(path)
+    for i in 0..bytes.len() {
+        let b = bytes.view_of()[i]
         let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
             b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
         if unreserved {
@@ -1114,11 +1461,11 @@ priv fn write_trashinfo_exclusive(
         let name = if i == 0 { base.clone() } else { "${base}.${stamp}.$i" }
         let info_path = join_path(info_dir, "$name.trashinfo")
         let file_path = join_path(files_dir, name)
-        if (try std.sys.Fs.exists(file_path)) is .Ok(true) {
+        if (try std.sys.Fs.exists_os(os_path(file_path))) is .Ok(true) {
             i += 1
             continue
         }
-        match (try std.sys.Fs.open(info_path, std.sys.OpenHow.CreateNew)) {
+        match (try std.sys.Fs.open_os(os_path(info_path), std.sys.OpenHow.CreateNew)) {
             .Ok(fd) => {
                 let wrote = (try std.sys.Fs.write_all(fd, info_bytes.view_of())) is .Ok(_)
                 std.sys.Fs.close_quiet(move fd)
@@ -1138,18 +1485,19 @@ priv fn write_trashinfo_exclusive(
 }
 
 /// Moves `paths` into FreeDesktop Trash (`Trash/files` + `Trash/info/<name>.trashinfo`).
-pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_dirs: Vec<str>) -> BatchResult needs { std.sys.Fs } {
+pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_dirs: Vec<str>, progress: CopyProgress) -> BatchResult needs { std.sys.Fs, RawFs } {
     let succeeded: Vec<str> = []
+    let dests: Vec<str> = []
     let failed: Vec<str> = []
     if trash_root.is_empty() {
         for p in paths { failed.push(p.clone()) }
-        return BatchResult { succeeded, failed, last_err: "cannot trash: HOME and XDG_DATA_HOME are unset" }
+        return BatchResult { succeeded, dests, failed, last_err: "cannot trash: HOME and XDG_DATA_HOME are unset" }
     }
     let files_dir = join_path(trash_root, "files")
     let info_dir = join_path(trash_root, "info")
     if (try std.sys.Fs.make_dir_all(files_dir)) is .Err(_) || (try std.sys.Fs.make_dir_all(info_dir)) is .Err(_) {
         for p in paths { failed.push(p.clone()) }
-        return BatchResult { succeeded, failed, last_err: "cannot initialize trash directories" }
+        return BatchResult { succeeded, dests, failed, last_err: "cannot initialize trash directories" }
     }
 
     let all_protected: Vec<str> = []
@@ -1163,6 +1511,8 @@ pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_di
     let last_err = ""
 
     for src in paths {
+        let _ = progress.item.fetch_add(1, std.sync.Ordering.Relaxed)
+        if progress.stopped() { failed.push(src.clone()); last_err = "stopped"; continue }
         if is_protected_path(src, all_protected) {
             failed.push(src.clone())
             last_err = "refusing to trash protected directory '${base_name_of(src)}'"
@@ -1170,9 +1520,9 @@ pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_di
         }
         // Resolve only the parent: resolving `src` itself would record a symlink's target.
         let base = base_name_of(src)
-        let abs_src = match (try std.sys.Fs.resolve(parent_of(src))) {
-            .Ok(r) => join_path(r, base),
-            .Err(_) => std.path.normalize(src),
+        let abs_src = match resolve_path(parent_of(src)) {
+            .Some(r) => join_path(r, base),
+            .None => std.path.normalize(src),
         }
         let info_body = "[Trash Info]\nPath=${percent_encode_path(abs_src)}\nDeletionDate=$del_date\n"
         let (tname, info_path) = match write_trashinfo_exclusive(info_dir, files_dir, base, stamp, info_body) {
@@ -1180,8 +1530,8 @@ pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_di
             .Err(why) => { failed.push(src.clone()); last_err = why; continue },
         }
         let dst_path = join_path(files_dir, tname)
-        match move_entry_safe(src, dst_path) {
-            .Ok(_) => succeeded.push(src.clone()),
+        match move_entry_safe(src, dst_path, progress) {
+            .Ok(_) => { succeeded.push(src.clone()); dests.push(dst_path) },
             .Err(why) => {
                 cleanup_file(info_path)
                 failed.push(src.clone())
@@ -1189,7 +1539,54 @@ pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_di
             },
         }
     }
-    BatchResult { succeeded, failed, last_err }
+    BatchResult { succeeded, dests, failed, last_err }
+}
+
+// ---------- Jobs ----------
+
+@derive(Copy, Eq, Show)
+pub enum JobKind { Copy, Move, Trash }
+
+/// A confirmed paste or trash, with everything a worker thread needs to run it.
+pub struct Job {
+    pub kind: JobKind
+    pub paths: Vec<str>
+    /// The folder to paste into, or the trash.
+    pub dest: str
+    pub now_ns: i64
+    pub protected: Vec<str>
+}
+
+pub fn Job.run(j: Job, progress: CopyProgress) -> BatchResult needs { std.sys.Fs, RawFs } {
+    match j.kind {
+        JobKind.Copy => paste_entries(j.paths, j.dest, false, j.protected, progress),
+        JobKind.Move => paste_entries(j.paths, j.dest, true, j.protected, progress),
+        JobKind.Trash => trash_entries(j.paths, j.dest, j.now_ns, j.protected, progress),
+    }
+}
+
+/// The disk `path` is on, or would be on once its missing folders are made.
+priv fn device_of(path: str) -> u64 needs { std.sys.Fs } {
+    let cur = path.clone()
+    loop {
+        if (try std.sys.Fs.stat_os(os_path(cur))) is .Ok(st) {
+            if !(st.kind is .Symlink) { return st.dev }
+            if (try std.sys.Fs.stat_follow_os(os_path(cur))) is .Ok(tst) { return tst.dev }
+        }
+        if cur == "/" || cur.is_empty() { return 0 }
+        cur = parent_of(cur)
+    }
+}
+
+/// Whether the job stays on one disk and so only renames, which is too quick to need a worker.
+pub fn Job.is_quick(j: Job) -> bool needs { std.sys.Fs } {
+    if j.kind is JobKind.Copy { return false }
+    let dev = device_of(j.dest)
+    for p in j.paths {
+        // The item sits on its folder's disk, even when it is a symlink to another one.
+        if device_of(parent_of(p)) != dev { return false }
+    }
+    true
 }
 
 /// Persists single-letter bookmarks (`k\tpath`) in `$XDG_STATE_HOME/eda/bookmarks` or `~/.local/state/eda/bookmarks`.

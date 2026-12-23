@@ -15,8 +15,10 @@
 
 ## Features
 
-- **Framed 3-pane Miller layout** in a sumi-ink and vermilion palette (24-bit truecolor with automatic 256-color fallback), breadcrumb header, relative mtimes, and human-readable sizes.
+- **Framed 3-pane Miller layout** in a sumi-ink and vermilion palette that follows your terminal's light or dark background (24-bit truecolor with automatic 256-color fallback), breadcrumb header, relative mtimes, and human-readable sizes.
 - **Fast in huge folders and repos:** git status and previews load on background threads, folders already on screen open without being read again, and only visible rows are looked up on disk.
+- **Background copies:** pasting or trashing across disks runs while you keep browsing, with progress in the status bar. `Esc` stops it and removes the unfinished item; `q` quits once it is done.
+- **No hidden file names:** names that are not valid UTF-8 are shown with their bytes spelled out (`caf\xE9.txt`) and can be opened, copied, renamed, and trashed. Only the fuzzy jump leaves them out. `file2` sorts before `file10`.
 - **Live updates:** files created, changed, or deleted by other programs show up on their own, with the cursor and scroll kept in place (inotify on Linux, a once-a-second check elsewhere).
 - **Git awareness (`pkg/git`):** displays the active branch and dirty count in the top bar, `M`/`A`/`?`/`D`/`!` badges next to changed files, and `·` on dirty folders.
 - **Rich previews:**
@@ -29,7 +31,7 @@
 - **Clean shell and editor integration:** suspends the TUI for `$EDITOR` (`e`/`Enter`), `$SHELL` (`S`), and `Ctrl-z`; writes raw directory bytes to `--cwd-file`; supports `--pick`, `--choose-file`, and `--print0`.
 - **Safe file mutations (all confirmed):**
   - Atomic exclusive create (`a`, end with `/` for directories, traversal rejected).
-  - Non-overwriting rename (`R`), streaming permission-preserving copy (`yy` + `p`), and move (`dd` + `p`) with self/descendant, symlink-alias, non-UTF-8, and mount-boundary guards.
+  - Non-overwriting rename (`R`), streaming permission-preserving copy (`yy` + `p`), and move (`dd` + `p`) with self/descendant, symlink-alias, and mount-boundary guards.
   - FreeDesktop Trash (`D`) writing both `Trash/files/<name>` and `Trash/info/<name>.trashinfo` under `$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`.
   - `--read-only` disables all file mutations, bookmark writes, `$EDITOR`, and `$SHELL` (while leaving navigation and OSC 52 clipboard yank available).
 
@@ -87,7 +89,7 @@ eda --init fish | source
 | `h` / `l`, `Left` / `Right` | Parent directory / enter directory |
 | `Enter` | Enter directory, pick file (`--pick`), or open file in `$EDITOR` |
 | `G`, `Home` / `End`, `Ctrl-d` / `Ctrl-u` | Jump to bottom/top, half-page down/up |
-| `J` / `K` | Scroll preview pane (clamped to viewport) |
+| `J` / `K`, wheel over it | Scroll preview pane (clamped to viewport) |
 | `f` / `Ctrl-p` | Recursive fuzzy jump across subtree |
 | `/` | Live fuzzy filter in current directory (`Enter` keep, `Esc` clear) |
 | `g` | Quick-jump menu (`g` top, `h` `~`, `c` config, `d` `~/Downloads`, `t` `/tmp`, `/` root) |
@@ -101,7 +103,8 @@ eda --init fish | source
 | `a` / `R` / `D` | Create (`dir/` for folder) / rename / confirm FreeDesktop Trash |
 | `~` / `-` | Jump to home / previous directory |
 | `?` | Toggle in-app keybinding help |
-| `q` / `Esc` | Clear active filter or quit |
+| `q` | Quit, once any running copy is done |
+| `Esc` | Stop a running copy, clear the filter, or quit |
 
 ## License
 

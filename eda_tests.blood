@@ -32,7 +32,7 @@ test "formatting, editor argv quoting, and Unicode key classification" {
 }
 
 test "safety: traversal, self-paste, symlink alias, protected cwd, and FreeDesktop trash" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-safe")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -59,16 +59,16 @@ test "safety: traversal, self-paste, symlink alias, protected cwd, and FreeDeskt
         assert is_same_or_ancestor(join_path(dir, "folder"), join_path(dir, "folder"))
         assert is_same_or_ancestor(join_path(dir, "folder"), sub)
         assert is_same_or_ancestor(join_path(dir, "folder"), join_path(alias, "inner"))
-        let bad_paste = paste_entries([join_path(dir, "folder")], sub, false, [dir.clone()])
+        let bad_paste = paste_entries([join_path(dir, "folder")], sub, false, [dir.clone()], CopyProgress.new())
         assert bad_paste.succeeded.is_empty() && bad_paste.failed.len() == 1
 
         // Protected cwd / ancestor cannot be trashed.
         let trash_root = join_path(dir, "_trash")
-        let prot_res = trash_entries([join_path(dir, "folder")], trash_root, 1_700_000_000_000_000_000, [sub.clone()])
+        let prot_res = trash_entries([join_path(dir, "folder")], trash_root, 1_700_000_000_000_000_000, [sub.clone()], CopyProgress.new())
         assert prot_res.succeeded.is_empty() && prot_res.failed.len() == 1
 
         // FreeDesktop trash writes both files/<name> and info/<name>.trashinfo.
-        let ok_res = trash_entries([join_path(dir, "fresh.txt")], trash_root, 1_700_000_000_000_000_000, [dir.clone()])
+        let ok_res = trash_entries([join_path(dir, "fresh.txt")], trash_root, 1_700_000_000_000_000_000, [dir.clone()], CopyProgress.new())
         assert ok_res.succeeded.len() == 1 && ok_res.failed.is_empty()
         assert std.sys.Fs.exists(join_path(trash_root, "files/fresh.txt"))?
         let info = std.sys.Fs.read_text(join_path(trash_root, "info/fresh.txt.trashinfo"))?
@@ -79,7 +79,7 @@ test "safety: traversal, self-paste, symlink alias, protected cwd, and FreeDeskt
 }
 
 test "large file preview reads prefix cleanly without failing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-big")?
         defer std.r#test.TempDir.close(move tmp)?
         let big_path = tmp.join("big.txt")?
@@ -96,7 +96,7 @@ test "large file preview reads prefix cleanly without failing" {
 }
 
 test "navigation, stale tab invalidation, read-only gating, goto rev, and narrow rendering" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-ui")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -177,7 +177,7 @@ test "navigation, stale tab invalidation, read-only gating, goto rev, and narrow
 }
 
 test "trashing a symlink records the link's own path, not its target" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-link")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = std.sys.Fs.resolve(tmp.path())?
@@ -187,7 +187,7 @@ test "trashing a symlink records the link's own path, not its target" {
         std.sys.Fs.symlink("missing.txt", join_path(dir, "dangling.txt"))?
 
         let picks: Vec<str> = [join_path(dir, "link.txt"), join_path(dir, "dangling.txt")]
-        let res = trash_entries(picks, trash_root, 1_700_000_000_000_000_000, [trash_root.clone()])
+        let res = trash_entries(picks, trash_root, 1_700_000_000_000_000_000, [trash_root.clone()], CopyProgress.new())
         assert res.succeeded.len() == 2
         let info = std.sys.Fs.read_text(join_path(trash_root, "info/link.txt.trashinfo"))?
         assert info.contains("Path=${join_path(dir, "link.txt")}\n")
@@ -198,7 +198,7 @@ test "trashing a symlink records the link's own path, not its target" {
 }
 
 test "moves by copy keep file and folder dates; plain copies get a new date" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-dates")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
@@ -210,20 +210,20 @@ test "moves by copy keep file and folder dates; plain copies get a new date" {
         std.sys.Fs.set_times(join_path(src, "old.txt"), at, at)?
         std.sys.Fs.set_times(src, at, at)?
 
-        assert staged_copy(src, join_path(dir, "moved"), true) is .Ok(_)
+        assert staged_copy(src, join_path(dir, "moved"), true, CopyProgress.new()) is .Ok(_)
         let moved = std.sys.Fs.stat_os(std.path.OsPath.from_str(join_path(dir, "moved")))?
         let moved_file = std.sys.Fs.stat_os(std.path.OsPath.from_str(join_path(dir, "moved/old.txt")))?
         assert moved.modified.ns == old.ns
         assert moved_file.modified.ns == old.ns
 
-        assert staged_copy(src, join_path(dir, "copied"), false) is .Ok(_)
+        assert staged_copy(src, join_path(dir, "copied"), false, CopyProgress.new()) is .Ok(_)
         let copied = std.sys.Fs.stat_os(std.path.OsPath.from_str(join_path(dir, "copied/old.txt")))?
         assert copied.modified.ns > old.ns
     }
 }
 
 test "trash prompt names marks from other folders, and fuzzy jump says when it stopped early" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-marks")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
@@ -253,12 +253,16 @@ test "trash prompt names marks from other folders, and fuzzy jump says when it s
     }
 }
 
+priv fn wheel_down(col: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col, row: 5, mods: 0 }
+}
+
 priv fn selected_name(b: Browser) -> str {
     match b.current_item() { .Some(it) => it.name, .None => "" }
 }
 
 test "changes by other programs keep the cursor, and a deleted folder falls back to its parent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-live")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = std.sys.Fs.resolve(tmp.path())?
@@ -297,7 +301,7 @@ test "changes by other programs keep the cursor, and a deleted folder falls back
 }
 
 test "previews that arrive after the cursor moved or the folder was reloaded are dropped" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-late")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = std.sys.Fs.resolve(tmp.path())?
@@ -326,7 +330,7 @@ test "previews that arrive after the cursor moved or the folder was reloaded are
 }
 
 test "folders opened from a listing on screen match a fresh read, and links open their target" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
         let tmp = std.r#test.TempDir.with_prefix("eda-reuse")?
         defer std.r#test.TempDir.close(move tmp)?
         let top = std.sys.Fs.resolve(tmp.path())?
@@ -365,5 +369,110 @@ test "folders opened from a listing on screen match a fresh read, and links open
         assert selected_name(b) == "zlink"
         let _ = b.handle_event(press('l'), "", 16, 15, 20, 38, 2, 16)
         assert b.cwd() == join_path(dir, "two")
+    }
+}
+
+priv fn open_at(dir: str) -> Browser needs { std.sys.Fs, RawFs } fails { Usage } {
+    let opts = default_options()
+    opts.start_dir = dir.clone()
+    let env0 = HostEnv { home: "", xdg_config: "", xdg_data: "", xdg_state: "" }
+    match Browser.open(opts, env0, 1_700_000_000_000_000_000) {
+        .Ok(b) => b,
+        .Err(why) => fail Usage { why },
+    }
+}
+
+test "names that are not valid UTF-8 are listed, opened, copied and trashed" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        if !std.os.linux() { return } // APFS refuses such names
+        let tmp = std.r#test.TempDir.with_prefix("eda-raw")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let folder = name_from_bytes(b"d\xE9")
+        let file = name_from_bytes(b"caf\xE9.txt")
+        std.sys.Fs.create_dir_mode_os(os_path(join_path(dir, folder)), 0o755)?
+        let fd = std.sys.Fs.open_os(os_path(join_path(join_path(dir, folder), file)), std.sys.OpenHow.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "coffee\n")?
+
+        let b = open_at(dir)?
+        assert shown(selected_name(b)) == "d\\xE9"
+        b.enter_dir(join_path(dir, folder), "")
+        assert b.visible_len() == 1 && shown(selected_name(b)) == "caf\\xE9.txt"
+        b.refresh_preview()
+        assert b.tabs[0].preview.lines[0] == "coffee"
+
+        let copied = paste_entries([join_path(dir, folder)], join_path(dir, folder), false, [], CopyProgress.new())
+        assert copied.failed.len() == 1 // into itself
+        let again = paste_entries([join_path(dir, folder)], dir, false, [], CopyProgress.new())
+        assert again.failed.is_empty()
+        let trash_root = join_path(dir, "_trash")
+        assert trash_entries(again.dests, trash_root, 1_700_000_000_000_000_000, [], CopyProgress.new()).failed.is_empty()
+        let (trashed, _) = list_directory(join_path(trash_root, "files"), false, SortMode.Name)
+        assert trashed.len() == 1 && shown(trashed.rows[0].name) == "d\\xE9.1"
+    }
+}
+
+test "names order by the value of their numbers" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-sort")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let want: Vec<str> = ["a1b10", "A2", "a10", "file1.txt", "file002.txt", "file10.txt", "file10a.txt", "filex.txt"]
+        for n in want { assert create_entry(tmp.path(), n) is .Ok(_) }
+        let (l, _) = list_directory(tmp.path(), false, SortMode.Name)
+        let got: Vec<str> = []
+        for r in l.rows { got.push(r.name.clone()) }
+        assert std.text.join(got, " ") == std.text.join(want, " ")
+    }
+}
+
+test "a copy runs outside the browser, holds up quitting, and settles once no prompt is open" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-job")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        assert create_entry(dir, "a.txt") is .Ok(_)
+        assert create_entry(dir, "b.txt") is .Ok(_)
+        let b = open_at(dir)?
+        b.move_by(1, 16)
+        for k in "yypy".chars() { let _ = b.handle_event(press(k), "", 16, 15, 20, 38, 2, 16) }
+        let .Some(job) = std.mem.replace(mut b.job_want, .None) else { assert false; return }
+        assert b.running is .Some(_) && b.visible_len() == 2
+
+        let _ = b.handle_event(press('q'), "", 16, 15, 20, 38, 2, 16)
+        assert !b.done && b.mode is InputMode.ConfirmQuit
+        let _ = b.handle_event(press('n'), "", 16, 15, 20, 38, 2, 16)
+
+        // The result waits while a prompt is about the selected item.
+        let _ = b.handle_event(press('R'), "", 16, 15, 20, 38, 2, 16)
+        b.job_result = .Some(job.run(CopyProgress.new()))
+        b.settle_job()
+        assert b.running is .Some(_)
+        let _ = b.handle_event(press(terminal.KEY_ESCAPE), "", 16, 15, 20, 38, 2, 16)
+        b.settle_job()
+        assert b.running is .None && b.status_msg == "copied 1 item(s)"
+        assert b.visible_len() == 3 && selected_name(b) == "b.txt"
+
+        // A job told to stop copies nothing more and leaves nothing behind.
+        let halted = CopyProgress.new()
+        halted.stop.store(true, std.sync.Ordering.Relaxed)
+        assert job.run(halted).last_err == "stopped"
+        assert b.reload("") && b.visible_len() == 3
+    }
+}
+
+test "the wheel scrolls the pane under the pointer" {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, std.os.Libc, RawFs = RawFs.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-wheel")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        std.sys.Fs.write_atomic(join_path(dir, "a.txt"), std.bytes.of_str("line\n".repeat(40)).view_of())?
+        for n in ["b", "c", "d", "e"] { assert create_entry(dir, n) is .Ok(_) }
+        let b = open_at(dir)?
+        b.refresh_preview()
+        let _ = b.handle_event(wheel_down(70), "", 16, 15, 20, 38, 2, 16)
+        assert b.tabs[0].preview_scroll == 3 && b.tabs[0].selected == 0
+        let _ = b.handle_event(wheel_down(30), "", 16, 15, 20, 38, 2, 16)
+        assert b.tabs[0].selected == 3
     }
 }

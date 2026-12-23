@@ -193,6 +193,17 @@ priv fn format_child_exit(label: str, exit: std.sys.Exit) -> str {
     }
 }
 
+/// Runs `argv` in `dir`. A folder whose name is not valid UTF-8 is entered through `sh`, because
+/// `RawCommand.cwd` is a `str`.
+priv fn command_in(dir: str, move argv: Vec<std.bytes.Bytes>) -> std.sys.RawCommand {
+    if !has_raw(dir) { return std.sys.RawCommand { argv, cwd: dir.clone() } }
+    let full: Vec<std.bytes.Bytes> = []
+    for w in ["sh", "-c", "cd -- \"$$1\" && shift && exec \"$$@\"", "sh"] { full.push(raw_bytes(w)) }
+    full.push(raw_bytes(dir))
+    for a in move argv { full.push(move a) }
+    std.sys.RawCommand { argv: full, cwd: "/" }
+}
+
 priv fn run_external(action: ExternalAction) -> str needs { std.sys.Env, std.sys.Process } {
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Inherit,
@@ -214,20 +225,10 @@ priv fn run_external(action: ExternalAction) -> str needs { std.sys.Env, std.sys
             let editor = std.sys.Env.var("EDITOR") ?? (std.sys.Env.var("VISUAL") ?? "vi")
             let words = parse_editor_argv(editor)
             let argv: Vec<std.bytes.Bytes> = []
-            for w in words {
-                let b = std.bytes.Bytes.new()
-                b.push_str(w)
-                argv.push(move b)
-            }
-            if argv.is_empty() {
-                let b = std.bytes.Bytes.new()
-                b.push_str("vi")
-                argv.push(move b)
-            }
-            let pb = std.bytes.Bytes.new()
-            pb.push_str(path)
-            argv.push(move pb)
-            let cmd = std.sys.RawCommand { argv, cwd: parent_of(path) }
+            for w in words { argv.push(raw_bytes(w)) }
+            if argv.is_empty() { argv.push(raw_bytes("vi")) }
+            argv.push(raw_bytes(path))
+            let cmd = command_in(parent_of(path), move argv)
             match (try std.sys.run_raw_inherit(cmd, opts)) {
                 .Ok(ex) => format_child_exit("editor", ex),
                 .Err(_) => "failed to launch $editor",
@@ -235,9 +236,7 @@ priv fn run_external(action: ExternalAction) -> str needs { std.sys.Env, std.sys
         },
         ExternalAction.Shell { cwd } => {
             let sh = std.sys.Env.var("SHELL") ?? "/bin/bash"
-            let sb = std.bytes.Bytes.new()
-            sb.push_str(sh)
-            let cmd = std.sys.RawCommand { argv: [move sb], cwd: cwd.clone() }
+            let cmd = command_in(cwd, [raw_bytes(sh)])
             match (try std.sys.run_raw_inherit(cmd, opts)) {
                 .Ok(ex) => format_child_exit("shell", ex),
                 .Err(_) => "failed to launch $sh",
@@ -261,6 +260,7 @@ priv fn paste_from_rx(u: terminal.Screen, span: std.bytes.Span) -> str {
 pub enum Reply {
     GitStatus { dir: str, info: GitInfo },
     Loaded { stamp: u64, preview: Preview },
+    JobDone { result: BatchResult },
 }
 
 /// How long a frame waits for its preview. Most load faster, which saves drawing the frame twice.
@@ -278,7 +278,7 @@ priv fn git_worker(req: std.sync.Channel<str>, res: std.sync.Channel<Reply>, wak
 }
 
 /// Loads previews off the UI thread, skipping those the cursor has already moved past.
-priv fn preview_worker(req: std.sync.Channel<PreviewJob>, res: std.sync.Channel<Reply>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
+priv fn preview_worker(req: std.sync.Channel<PreviewJob>, res: std.sync.Channel<Reply>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys, RawFs } {
     loop {
         let job = try { req.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         while req.try_recv() is .Ok(newer) { job = newer }
@@ -288,6 +288,17 @@ priv fn preview_worker(req: std.sync.Channel<PreviewJob>, res: std.sync.Channel<
     }
 }
 
+/// Runs pastes and trashing that copy data, one at a time.
+priv fn job_worker(req: std.sync.Channel<Job>, res: std.sync.Channel<Reply>, progress: CopyProgress, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys, RawFs } {
+    loop {
+        let job = try { req.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let _ = res.try_send(Reply.JobDone { result: job.run(progress) })
+        let _ = waker.wake()
+    }
+}
+
+/// How often the progress of a job is drawn.
+priv const JOB_TICK_NS: i64 = 100_000_000
 /// Live updates run at most this often, and less often in folders that are slow to list.
 priv const REFRESH_GAP_NS: u64 = 200_000_000
 /// How often to look for changes where the system cannot signal them.
@@ -312,10 +323,12 @@ priv fn run_session_once(
     wch: terminal.WakeChannel,
     git_req: std.sync.Channel<str>,
     preview_req: std.sync.Channel<PreviewJob>,
+    job_req: std.sync.Channel<Job>,
+    progress: CopyProgress,
     res: std.sync.Channel<Reply>,
     mut watch: FolderWatch,
 ) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, RawFs
 } {
     let hopts = terminal.HostOptions { mouse: true, kitty: true, probes: true, inline: 0 }
     let h = terminal.host_open_fds(tty_fd, tty_fd, hopts)
@@ -361,6 +374,14 @@ priv fn run_session_once(
                 b.show_git(dir, load_git_info(dir))
             }
         }
+        if std.mem.replace(mut b.job_want, .None) is .Some(job) {
+            progress.reset()
+            if threaded {
+                let _ = job_req.try_send(job)
+            } else {
+                b.job_result = .Some(job.run(progress))
+            }
+        }
         if !threaded {
             b.refresh_preview()
         } else if b.next_preview() is .Some(job) {
@@ -372,7 +393,13 @@ priv fn run_session_once(
             match reply {
                 Reply.GitStatus { dir, info } => b.show_git(dir, info),
                 Reply.Loaded { stamp, preview } => b.show_preview(stamp, preview),
+                Reply.JobDone { result } => { b.job_result = .Some(result) },
             }
+        }
+        b.settle_job()
+        if b.running is .Some(run) {
+            if run.stop { progress.stop.store(true, std.sync.Ordering.Relaxed) }
+            b.show_progress(progress)
         }
         watch.set(b.watched_paths(watch.fd < 0))
         b.ensure_visible(pre_lay.list_h)
@@ -405,13 +432,14 @@ priv fn run_session_once(
         let deadline = u.wait_deadline(0)
         if deadline == 0 && threaded {
             let now = std.perf.now_ns()
-            let ready = if !(b.mode is InputMode.Normal) {
-                wait_ui(wch, mut h, mut u, mut b, -1, -1)
-            } else if now < refresh_at {
-                wait_ui(wch, mut h, mut u, mut b, -1, (refresh_at - now).to_i64())
-            } else {
-                wait_ui(wch, mut h, mut u, mut b, watch.fd, if watch.fd >= 0 { -1 } else { POLL_NS })
-            }
+            let watch_fd: i32 = -1
+            let wait: i64 = -1
+            if !(b.mode is InputMode.Normal) { () }
+            else if now < refresh_at { wait = (refresh_at - now).to_i64() }
+            else if watch.fd >= 0 { watch_fd = watch.fd }
+            else { wait = POLL_NS }
+            if b.running is .Some(_) && (wait < 0 || wait > JOB_TICK_NS) { wait = JOB_TICK_NS }
+            let ready = wait_ui(wch, mut h, mut u, mut b, watch_fd, wait)
             if ready >= 0 && (ready & terminal.WAIT_INPUT) == 0 { continue }
         }
         let n = h.read(deadline, mut rbuf.slice_mut(0, 4096))
@@ -443,7 +471,7 @@ priv fn run_session_once(
 priv fn deliver(b: Browser, opts: Options, code: u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if code != 0 || b.cancelled { return code }
     if !opts.cwd_file.is_empty() {
-        let payload = std.bytes.of_str(b.cwd())
+        let payload = raw_bytes(b.cwd())
         if (try std.sys.Fs.write_atomic(opts.cwd_file, payload.view_of())) is .Err(_) {
             std.sys.Stdio.eprintln("eda: failed to write --cwd-file '${opts.cwd_file}'")
             return 2
@@ -451,22 +479,25 @@ priv fn deliver(b: Browser, opts: Options, code: u8) -> u8 needs { std.sys.Fs, s
     }
     if !b.picked.is_empty() {
         let sep = if opts.print0 { "\0" } else { "\n" }
-        let out = "${std.text.join(b.picked, sep)}$sep"
+        let out = std.bytes.Bytes.new()
+        for p in b.picked {
+            out.push_bytes(raw_bytes(p).view_of())
+            out.push_str(sep)
+        }
         if !opts.choose_file.is_empty() {
-            let payload = std.bytes.of_str(out)
-            if (try std.sys.Fs.write_atomic(opts.choose_file, payload.view_of())) is .Err(_) {
+            if (try std.sys.Fs.write_atomic(opts.choose_file, out.view_of())) is .Err(_) {
                 std.sys.Stdio.eprintln("eda: failed to write --choose-file '${opts.choose_file}'")
                 return 2
             }
         } else {
-            if (try std.sys.Stdio.write_out(out)) is .Err(_) { return 2 }
+            if (try std.sys.Stdio.write_out(out.view_of())) is .Err(_) { return 2 }
         }
     }
     code
 }
 
 priv fn run_tui(mut b: Browser, opts: Options) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, RawFs
 } {
     let tty = try { std.sys.Fs.open_os(std.path.OsPath.from_str("/dev/tty"), std.sys.OpenHow.ReadWrite)? } catch {
         std.sys.IoError { .. } => {
@@ -482,14 +513,17 @@ priv fn run_tui(mut b: Browser, opts: Options) -> u8 needs {
     let waker = wch.waker()
     let git_req: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
     let preview_req: std.sync.Channel<PreviewJob> = std.sync.Channel.new<PreviewJob>(0)
+    let job_req: std.sync.Channel<Job> = std.sync.Channel.new<Job>(0)
+    let progress = CopyProgress.new()
     let res: std.sync.Channel<Reply> = std.sync.Channel.new<Reply>(0)
     let watch = FolderWatch.open()
     defer watch.close()
     scope {
         let git_task = fork { git_worker(git_req, res, waker) }
         let preview_task = fork { preview_worker(preview_req, res, waker) }
+        let job_task = fork { job_worker(job_req, res, progress, waker) }
         while !b.done {
-            code = run_session_once(mut b, tty_fd, wch, git_req, preview_req, res, mut watch)
+            code = run_session_once(mut b, tty_fd, wch, git_req, preview_req, job_req, progress, res, mut watch)
             if code != 0 { break }
             if !(b.external is ExternalAction.None) {
                 let act = std.mem.replace(mut b.external, ExternalAction.None)
@@ -501,24 +535,38 @@ priv fn run_tui(mut b: Browser, opts: Options) -> u8 needs {
                 break
             }
         }
+        // Wait for a job to stop and remove the item it had half copied. One that never reached the
+        // worker has nothing to stop.
+        if b.running is .Some(_) && b.job_want is .None && b.job_result is .None {
+            progress.stop.store(true, std.sync.Ordering.Relaxed)
+            loop {
+                let reply = try { res.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                if reply is Reply.JobDone { .. } { break }
+            }
+        }
         // The terminal is restored by now, so exit without joining the workers: a git status still
         // running in a large repo would hold up the shell. The rest only satisfies the compiler.
         std.os.exit(deliver(b, opts, code))
         std.sync.Channel.close(git_req)
         std.sync.Channel.close(preview_req)
+        std.sync.Channel.close(job_req)
         let _ = std.tasks.Task.join(move git_task)
         let _ = std.tasks.Task.join(move preview_task)
+        let _ = std.tasks.Task.join(move job_task)
     }
     std.sync.Channel.release(move git_req)
     std.sync.Channel.release(move preview_req)
+    std.sync.Channel.release(move job_req)
     std.sync.Channel.release(move res)
     terminal.WakeChannel.close(move wch)
     code
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let opts = try { parse_args(std.os.args())? } catch {
+    provide { std.sys.Host, std.sys.FsSys, walk.DarwinBulkSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, RawFs = RawFs.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args: Vec<str> = []
+        for a in std.os.args_bytes() { args.push(name_from_bytes(a.view_of())) }
+        let opts = try { parse_args(args)? } catch {
             Usage { why } => {
                 std.sys.Stdio.eprintln("eda: $why (--help lists options)")
                 return 2
