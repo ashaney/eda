@@ -175,3 +175,80 @@ test "navigation, stale tab invalidation, read-only gating, goto rev, and narrow
         assert b.external is ExternalAction.Suspend
     }
 }
+
+test "trashing a symlink records the link's own path, not its target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-link")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let trash_root = join_path(dir, "_trash")
+        assert create_entry(dir, "real.txt") is .Ok(_)
+        std.sys.Fs.symlink("real.txt", join_path(dir, "link.txt"))?
+        std.sys.Fs.symlink("missing.txt", join_path(dir, "dangling.txt"))?
+
+        let picks: Vec<str> = [join_path(dir, "link.txt"), join_path(dir, "dangling.txt")]
+        let res = trash_entries(picks, trash_root, 1_700_000_000_000_000_000, [trash_root.clone()])
+        assert res.succeeded.len() == 2
+        let info = std.sys.Fs.read_text(join_path(trash_root, "info/link.txt.trashinfo"))?
+        assert info.contains("Path=${join_path(dir, "link.txt")}\n")
+        let info2 = std.sys.Fs.read_text(join_path(trash_root, "info/dangling.txt.trashinfo"))?
+        assert info2.contains("Path=${join_path(dir, "dangling.txt")}\n")
+        assert std.sys.Fs.exists(join_path(dir, "real.txt"))?
+    }
+}
+
+test "moves by copy keep file and folder dates; plain copies get a new date" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-dates")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let src = join_path(dir, "src")
+        assert create_entry(dir, "src/") is .Ok(_)
+        assert create_entry(src, "old.txt") is .Ok(_)
+        let old = std.time.Timestamp { ns: 1_577_934_245_123_456_789 }
+        let at = std.sys.FileTime.At { value: old }
+        std.sys.Fs.set_times(join_path(src, "old.txt"), at, at)?
+        std.sys.Fs.set_times(src, at, at)?
+
+        assert staged_copy(src, join_path(dir, "moved"), true) is .Ok(_)
+        let moved = std.sys.Fs.stat_os(std.path.OsPath.from_str(join_path(dir, "moved")))?
+        let moved_file = std.sys.Fs.stat_os(std.path.OsPath.from_str(join_path(dir, "moved/old.txt")))?
+        assert moved.modified.ns == old.ns
+        assert moved_file.modified.ns == old.ns
+
+        assert staged_copy(src, join_path(dir, "copied"), false) is .Ok(_)
+        let copied = std.sys.Fs.stat_os(std.path.OsPath.from_str(join_path(dir, "copied/old.txt")))?
+        assert copied.modified.ns > old.ns
+    }
+}
+
+test "trash prompt names marks from other folders, and fuzzy jump says when it stopped early" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eda-marks")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let sub = join_path(dir, "sub")
+        assert create_entry(dir, "sub/") is .Ok(_)
+        assert create_entry(sub, "x.txt") is .Ok(_)
+        assert create_entry(sub, "y.txt") is .Ok(_)
+        let opts = default_options()
+        opts.start_dir = sub.clone()
+        let env0 = HostEnv { home: "", xdg_config: "", xdg_data: "", xdg_state: "" }
+        let .Ok(b) = Browser.open(opts, env0, 1_700_000_000_000_000_000) else {
+            assert false
+            return
+        }
+        assert b.trash_prompt() == "Move 'x.txt' to Trash? [y/N]"
+        b.toggle_mark()
+        b.enter_dir(dir, "")
+        assert b.trash_prompt() == "Move 'x.txt' (in 'sub', not this folder) to Trash? [y/N]"
+        b.toggle_mark()
+        assert b.trash_prompt() == "Move 2 items (1 in other folders) to Trash? [y/N]"
+
+        b.open_fuzzy_jump()
+        assert b.jump_all.len() == 2 && !b.jump_capped
+        assert walk_subtree(dir, false, 1).len() == 1
+        assert jump_title(3, 9, false) == " fuzzy jump (3/9) "
+        assert jump_title(3, 9, true) == " fuzzy jump (3/9, first 9 files only) "
+    }
+}

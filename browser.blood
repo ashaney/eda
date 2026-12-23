@@ -87,6 +87,7 @@ pub struct Browser {
     pub prompt_buf: str
     pub matcher: fuzzy.Matcher
     pub jump_all: Vec<str>
+    pub jump_capped: bool
     pub jump_matches: Vec<fuzzy.Ranked>
     pub jump_query: str
     pub jump_sel: u64
@@ -165,6 +166,7 @@ pub fn Browser.open(opts: Options, env: HostEnv, now_ns: i64) -> Result<Browser,
         prompt_buf: "",
         matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart),
         jump_all: [],
+        jump_capped: false,
         jump_matches: [],
         jump_query: "",
         jump_sel: 0,
@@ -433,9 +435,39 @@ pub fn Browser.toggle_mark(mut b: Browser) {
     b.rev += 1
 }
 
+/// Fuzzy jump stops here so opening it on a huge tree stays quick; the panel title says when it did.
+pub const JUMP_MAX_FILES: u64 = 100_000
+
+/// Title of the fuzzy jump panel, marking a file list that was cut short.
+pub fn jump_title(matches: u64, total: u64, capped: bool) -> str {
+    if capped { " fuzzy jump ($matches/$total, first $total files only) " }
+    else { " fuzzy jump ($matches/$total) " }
+}
+
+/// Describes what `D` will trash, pointing out marked items that are not in the current folder.
+pub fn Browser.trash_prompt(b: Browser) -> str {
+    let targets = b.chosen_paths()
+    let cwd = b.tabs[b.active_tab].cwd.clone()
+    if targets.len() == 1 {
+        let name = terminal.sanitize(base_name_of(targets[0]))
+        let par = parent_of(targets[0])
+        if par == cwd { return "Move '$name' to Trash? [y/N]" }
+        return "Move '$name' (in '${terminal.sanitize(base_name_of(par))}', not this folder) to Trash? [y/N]"
+    }
+    let away: u64 = 0
+    for t in targets {
+        if parent_of(t) != cwd { away += 1 }
+    }
+    if away == 0 { return "Move ${targets.len()} items to Trash? [y/N]" }
+    "Move ${targets.len()} items ($away in other folders) to Trash? [y/N]"
+}
+
 pub fn Browser.open_fuzzy_jump(mut b: Browser) needs { std.sys.Fs } {
     let root = b.tabs[b.active_tab].cwd.clone()
-    b.jump_all = walk_subtree(root, b.show_hidden, 8000)
+    // Ask for one extra file so a tree of exactly JUMP_MAX_FILES is not reported as cut short.
+    b.jump_all = walk_subtree(root, b.show_hidden, JUMP_MAX_FILES + 1)
+    b.jump_capped = b.jump_all.len() > JUMP_MAX_FILES
+    if b.jump_capped { let _ = try b.jump_all.pop() }
     b.jump_query = ""
     b.refilter_jump()
     b.mode = InputMode.FuzzyJump

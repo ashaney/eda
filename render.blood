@@ -398,7 +398,7 @@ priv fn draw_fuzzy_overlay(mut g: terminal.Grid, b: Browser, cols: u64, rows: u6
     terminal.clear_rect(mut g, area, terminal.style_fg_bg(c_washi(), bg))
     terminal.draw_box(mut g, area, terminal.Border.Rounded, terminal.style_fg_bg(c_vermilion(), bg))
 
-    let title = " fuzzy jump (${b.jump_matches.len()}/${b.jump_all.len()}) "
+    let title = jump_title(b.jump_matches.len(), b.jump_all.len(), b.jump_capped)
     let _ = terminal.put_str_clipped(mut g, bx + 2, by, sat_sub(bw, 4), title, terminal.style_full(c_washi(), bg, terminal.ATTR_BOLD))
 
     let py = by + 1
@@ -702,9 +702,7 @@ pub fn draw_browser(mut u: terminal.Screen, mut b: Browser) -> Layout {
         },
         InputMode.ConfirmTrash => {
             terminal.hide_cursor(mut u.grid)
-            let targets = b.chosen_paths()
-            let label = if targets.len() == 1 { terminal.sanitize(base_name_of(targets[0])) } else { "${targets.len()} items" }
-            let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, "Move '$label' to Trash? [y/N]", bar_vermilion)
+            let _ = terminal.put_str_clipped(mut u.grid, 1, bot_y, bot_w, b.trash_prompt(), bar_vermilion)
         },
         InputMode.ConfirmPaste => {
             terminal.hide_cursor(mut u.grid)

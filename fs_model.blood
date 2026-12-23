@@ -639,7 +639,8 @@ priv fn preflight_tree(path: str, root_dev: u64, depth: u64) -> Result<(), str> 
 
 /// Recursively copies `src` to nonexistent `dst`, preserving file permissions and symlinks,
 /// using streaming `Fs.copy_file_with` (no whole-file RAM buffering, no overwrite).
-priv fn copy_tree_exclusive(src: str, dst: str, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+/// With `keep_times`, files and directories also keep their modification dates (used for moves).
+priv fn copy_tree_exclusive(src: str, dst: str, depth: u64, keep_times: bool) -> Result<(), str> needs { std.sys.Fs } {
     if depth > 48 { return .Err("directory nested too deeply") }
     let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
         .Ok(s) => s,
@@ -661,7 +662,10 @@ priv fn copy_tree_exclusive(src: str, dst: str, depth: u64) -> Result<(), str> n
             mode: std.sys.CopyMode.Preserve,
         }
         return match (try std.sys.Fs.copy_file_with(src, dst, opts)) {
-            .Ok(_) => .Ok(()),
+            .Ok(_) => {
+                if keep_times { copy_mtime(dst, st.modified) }
+                .Ok(())
+            },
             .Err(std.sys.IoError { kind, .. }) => match kind {
                 std.sys.IoKind.Exists => .Err("destination already exists: ${base_name_of(dst)}"),
                 _ => .Err("copy failed for ${base_name_of(src)}"),
@@ -682,11 +686,19 @@ priv fn copy_tree_exclusive(src: str, dst: str, depth: u64) -> Result<(), str> n
             return .Err("non-UTF-8 filename in ${base_name_of(src)}")
         }
         for e in listing.entries {
-            copy_tree_exclusive(join_path(src, e.name), join_path(dst, e.name), depth + 1)?
+            copy_tree_exclusive(join_path(src, e.name), join_path(dst, e.name), depth + 1, keep_times)?
         }
+        // After the children: adding entries to `dst` changes its own date.
+        if keep_times { copy_mtime(dst, st.modified) }
         return .Ok(())
     }
     .Err("unsupported file kind: ${base_name_of(src)}")
+}
+
+/// Best effort: some filesystems cannot store dates, which must not fail the move itself.
+priv fn copy_mtime(dst: str, modified: std.time.Timestamp) needs { std.sys.Fs } {
+    let at = std.sys.FileTime.At { value: modified }
+    if (try std.sys.Fs.set_times(dst, std.sys.FileTime.Omit, at)) is .Err(_) { () }
 }
 
 priv fn cleanup_tree(path: str) needs { std.sys.Fs } {
@@ -703,19 +715,19 @@ priv fn cleanup_os(path: std.path.OsPath) needs { std.sys.Fs } {
 
 /// Copies `src` to `dst` using a sibling staging directory when `src` is a directory so partial
 /// failures never leave half-copied trees at `dst`.
-priv fn staged_copy(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+priv fn staged_copy(src: str, dst: str, keep_times: bool) -> Result<(), str> needs { std.sys.Fs } {
     let st = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(src))) {
         .Ok(s) => s,
         .Err(_) => return .Err("cannot stat ${base_name_of(src)}"),
     }
     preflight_tree(src, st.dev, 0)?
     if !(st.kind is .Dir) {
-        return copy_tree_exclusive(src, dst, 0)
+        return copy_tree_exclusive(src, dst, 0, keep_times)
     }
     let par = parent_of(dst)
     let (pid, nonce) = std.sys.Fs.temp_seed(base_name_of(dst))
     let stage = join_path(par, ".eda-stage-$pid-$nonce")
-    match copy_tree_exclusive(src, stage, 0) {
+    match copy_tree_exclusive(src, stage, 0, keep_times) {
         .Err(why) => {
             cleanup_tree(stage)
             return .Err(why)
@@ -763,7 +775,7 @@ priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.F
                 std.sys.IoKind.Exists => return .Err("destination already exists: ${base_name_of(dst)}"),
                 std.sys.IoKind.Other { code } => {
                     if code == std.os.EXDEV {
-                        staged_copy(src, dst)?
+                        staged_copy(src, dst, true)?
                         return match (try std.sys.Fs.remove_os(std.path.OsPath.from_str(src))) {
                             .Ok(_) => .Ok(()),
                             .Err(_) => .Err("copied to destination, but could not remove source ${base_name_of(src)}"),
@@ -783,7 +795,7 @@ priv fn move_entry_safe(src: str, dst: str) -> Result<(), str> needs { std.sys.F
                     return .Err("rename failed for ${base_name_of(src)} (errno $code)")
                 }
                 // Cross-device move: preflighted staged copy, then remove original only after copy succeeds.
-                staged_copy(src, dst)?
+                staged_copy(src, dst, true)?
                 match (try std.sys.Fs.remove_tree(src)) {
                     .Ok(_) => .Ok(()),
                     .Err(_) => .Err("copied across filesystems, but could not remove source ${base_name_of(src)}"),
@@ -841,7 +853,7 @@ pub fn paste_entries(sources: Vec<str>, dest_dir: str, cut: bool, protected_dirs
             .Ok(d) => d,
             .Err(why) => { failed.push(src.clone()); last_err = why; continue },
         }
-        let res = if cut { move_entry_safe(src, dst) } else { staged_copy(src, dst) }
+        let res = if cut { move_entry_safe(src, dst) } else { staged_copy(src, dst, false) }
         match res {
             .Ok(_) => succeeded.push(src.clone()),
             .Err(why) => { failed.push(src.clone()); last_err = why },
@@ -961,8 +973,12 @@ pub fn trash_entries(paths: Vec<str>, trash_root: str, now_ns: i64, protected_di
             last_err = "refusing to trash protected directory '${base_name_of(src)}'"
             continue
         }
-        let abs_src = match (try std.sys.Fs.resolve(src)) { .Ok(r) => r, .Err(_) => std.path.normalize(src) }
+        // Resolve only the parent: resolving `src` itself would record a symlink's target.
         let base = base_name_of(src)
+        let abs_src = match (try std.sys.Fs.resolve(parent_of(src))) {
+            .Ok(r) => join_path(r, base),
+            .Err(_) => std.path.normalize(src),
+        }
         let info_body = "[Trash Info]\nPath=${percent_encode_path(abs_src)}\nDeletionDate=$del_date\n"
         let (tname, info_path) = match write_trashinfo_exclusive(info_dir, files_dir, base, stamp, info_body) {
             .Ok(pair) => pair,
