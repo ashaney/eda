@@ -479,7 +479,11 @@ priv fn run_session_once(
             } else {
                 let seq_bytes = std.bytes.of_str(seq)
                 if h.write(seq_bytes.view_of()) {
-                    b.status_msg = "sent to clipboard (OSC 52)"
+                    // A tmux on the far side of SSH drops the sequence without a word unless this is
+                    // on. The setting came with tmux 3.3; older ones let the sequence through.
+                    let gated = u.caps.mux is terminal.Mux.Tmux && u.caps.from_xtversion
+                        && (u.caps.ver_major != 3 || u.caps.ver_minor >= 3)
+                    b.status_msg = if gated { "sent to clipboard if tmux has allow-passthrough on" } else { "sent to clipboard (OSC 52)" }
                 } else {
                     b.status_msg = "clipboard write failed"
                 }
